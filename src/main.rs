@@ -396,8 +396,45 @@ fn is_broken_pipe(error: &(dyn std::error::Error + 'static)) -> bool {
     error.source().is_some_and(is_broken_pipe)
 }
 
+fn print_json_error(code: u8, kind: &str, message: &str) {
+    let _ = writeln!(
+        io::stderr(),
+        "{}",
+        serde_json::json!({
+            "schema_version": JSON_SCHEMA_VERSION,
+            "error": {
+                "code": code,
+                "kind": kind,
+                "message": message,
+            }
+        })
+    );
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            let json = env::args_os()
+                .skip(1)
+                .take_while(|arg| arg != "--")
+                .any(|arg| arg == "--json");
+            if json
+                && !matches!(
+                    error.kind(),
+                    clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+                )
+            {
+                print_json_error(
+                    ErrorKind::Usage.exit_code(),
+                    ErrorKind::Usage.as_str(),
+                    error.to_string().trim_end(),
+                );
+                return ExitCode::from(ErrorKind::Usage.exit_code());
+            }
+            error.exit();
+        }
+    };
     let json = cli.json;
     match execute(cli.command, json) {
         Ok(code) => code,
@@ -423,18 +460,7 @@ fn main() -> ExitCode {
                 message.to_owned()
             };
             if json {
-                let _ = writeln!(
-                    io::stderr(),
-                    "{}",
-                    serde_json::json!({
-                        "schema_version": JSON_SCHEMA_VERSION,
-                        "error": {
-                            "code": code,
-                            "kind": kind,
-                            "message": msg,
-                        }
-                    })
-                );
+                print_json_error(code, kind, &msg);
             } else {
                 let _ = writeln!(io::stderr(), "onedp: {msg}");
             }

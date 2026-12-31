@@ -1945,3 +1945,38 @@ fn broken_pipe_exits_quietly_without_panicking() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn json_parse_errors_use_json_envelope_and_preserve_help_and_version() {
+    let (_scratch, root) = fixture();
+    for args in [
+        &["--json", "snapshot", "--not-a-flag"][..],
+        &["snapshot", "--not-a-flag", "--json"][..],
+        &["--json"][..],
+    ] {
+        let output = invoke(&root, args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["schema_version"], 1);
+        assert_eq!(error["error"]["code"], 2);
+        assert_eq!(error["error"]["kind"], "usage");
+        assert!(error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("error:"));
+    }
+
+    for flag in ["--help", "--version"] {
+        let normal = invoke(&root, &[flag]);
+        let output = invoke(&root, &["--json", flag]);
+        assert_eq!(output.status.code(), Some(0));
+        assert!(!output.stdout.is_empty());
+        assert_eq!(output.stdout, normal.stdout);
+        assert!(output.stderr.is_empty());
+    }
+
+    let plain = invoke(&root, &["snapshot", "--not-a-flag"]);
+    assert_eq!(plain.status.code(), Some(2));
+    assert!(plain.stderr.starts_with(b"error: unexpected argument"));
+}
