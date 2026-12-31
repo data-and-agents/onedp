@@ -1,0 +1,42 @@
+[package]
+name = "onedp"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+readme = "README.md"
+include = [
+    "/src/**",
+    "/tests/**",
+    "/examples/**",
+    "/docs/**",
+    "/skills/**",
+    "/notices/**",
+    "/.github/ISSUE_TEMPLATE/**",
+    "/.github/pull_request_template.md",
+    "/README.md",
+    "/CONTRIBUTING.md",
+    "/CODE_OF_CONDUCT.md",
+    "/GOVERNANCE.md",
+    "/PROVENANCE.md",
+    "/SECURITY.md",
+    "/LICENSE",
+    "/NOTICE",
+]
+description = "Local ETL pipeline snapshots, restore, and lineage"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+csv = "1.4.0"
+hex = "0.4"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "pnm"] }
+iri-string = { version = "0.7.17", default-features = false }
+parquet = { version = "60.3.0", default-features = false }
+rusqlite = { version = "0.32", features = ["blob", "bundled"] }
+rustix = { version = "1", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+time = { version = "0.3.55", default-features = false, features = ["parsing"] }
+uuid = { version = "1.30.0", default-features = false }

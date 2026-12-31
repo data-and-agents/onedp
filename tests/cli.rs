@@ -1,0 +1,1457 @@
+use serde_json::Value;
+use std::{
+    fs::{self, File},
+    os::unix::fs::{symlink, PermissionsExt},
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+use tempfile::TempDir;
+
+fn invoke(root: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_onedp"))
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn run(root: &Path, args: &[&str]) -> String {
+    let output = invoke(root, args);
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn fail(root: &Path, args: &[&str], message: &str) {
+    let output = invoke(root, args);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && stderr.contains(message),
+        "{args:?}: {stderr}"
+    );
+}
+
+fn fixture() -> (TempDir, PathBuf) {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().join("pipeline");
+    fs::create_dir(&root).unwrap();
+    (scratch, root)
+}
+
+fn lineage(root: &Path, args: &[&str]) -> Value {
+    serde_json::from_str(&run(root, args)).unwrap()
+}
+
+#[test]
+fn snapshot_diff_and_restore_across_processes() {
+    let (scratch, root) = fixture();
+    fail(&root, &["status"], "no pipeline found");
+    fs::write(root.join(".gitignore"), "keep-this-rule").unwrap();
+    run(&root, &["init"]);
+    fs::write(
+        root.join("onedp.json"),
+        r#"{"command":["sh","-c","touch unexpected"]}"#,
+    )
+    .unwrap();
+    fs::write(root.join("dependencies.lock"), "old dependency\n").unwrap();
+    fs::write(root.join("etl.sh"), "#!/bin/sh\n").unwrap();
+    fs::set_permissions(root.join("etl.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(run(&root, &["status"]).contains("No snapshots"));
+    assert_eq!(run(&root, &["snapshot", "-m", "baseline"]), "1\n");
+    assert!(!root.join("unexpected").exists());
+    assert_eq!(
+        root.join(".onedp").metadata().unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    run(&root, &["init"]);
+    assert_eq!(
+        fs::read_to_string(root.join(".gitignore")).unwrap(),
+        "keep-this-rule\n/.onedp/\n"
+    );
+
+    fs::write(root.join("dependencies.lock"), "new dependency\n").unwrap();
+    fs::remove_file(root.join("etl.sh")).unwrap();
+    fs::write(root.join("new"), []).unwrap();
+    assert!(run(&root, &["diff"]).contains("M\t\"dependencies.lock\""));
+    assert_eq!(run(&root, &["snapshot"]), "2\n");
+    assert!(run(&root, &["status"]).contains("Working tree clean"));
+    let diff = run(&root, &["diff", "1", "2"]);
+    assert!(diff.contains("M\t\"dependencies.lock\"") && diff.contains("D\t\"etl.sh\""));
+    assert!(diff.contains("A\t\"new\""));
+    assert!(run(&root, &["log", "-n", "1"]).starts_with("2 "));
+    let history = lineage(&root, &["lineage"]);
+    assert_eq!(history["snapshot"]["parent"], 1);
+    assert_eq!(history["files"]["new"]["size"], 0);
+
+    run(&root, &["restore", "1"]);
+    let restored = scratch.path().join("pipeline-restore-1");
+    assert_eq!(
+        fs::read(restored.join("dependencies.lock")).unwrap(),
+        b"old dependency\n"
+    );
+    assert_eq!(
+        fs::read(restored.join("onedp.json")).unwrap(),
+        fs::read(root.join("onedp.json")).unwrap()
+    );
+    assert_eq!(
+        restored
+            .join("etl.sh")
+            .metadata()
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::read(root.join("dependencies.lock")).unwrap(),
+        b"new dependency\n"
+    );
+
+    fail(&root, &["restore", "1"], "already exists");
+    fail(
+        &root,
+        &["restore", "--to", "new-restore"],
+        "outside initialized repositories",
+    );
+    symlink(
+        restored.join("missing"),
+        scratch.path().join("restore-link"),
+    )
+    .unwrap();
+    fail(
+        &root,
+        &["restore", "--to", "../restore-link"],
+        "already exists",
+    );
+    assert!(!restored.join("missing").exists());
+}
+
+#[test]
+fn nearest_pipeline_owns_history_and_excludes_links_and_nested_state() {
+    let (scratch, root) = fixture();
+    let nested = root.join("nested");
+    let deeper = nested.join("subdir");
+    let sibling = scratch.path().join("sibling");
+    fs::create_dir_all(&deeper).unwrap();
+    fs::create_dir(&sibling).unwrap();
+    for pipeline in [&root, &nested, &sibling] {
+        run(pipeline, &["init"]);
+    }
+    fs::write(root.join("root.txt"), "parent").unwrap();
+    fs::write(deeper.join("nested.txt"), "child").unwrap();
+    fs::write(sibling.join("sibling.txt"), "sibling secret").unwrap();
+    symlink(&sibling, root.join("sibling-link")).unwrap();
+    symlink(sibling.join("sibling.txt"), root.join("file-link")).unwrap();
+    fs::create_dir(root.join(".git")).unwrap();
+    fs::write(root.join(".git/config"), "private Git settings").unwrap();
+    if !root.join(".OnEdP").exists() {
+        fs::create_dir(root.join(".OnEdP")).unwrap();
+        fs::write(root.join(".OnEdP/content"), "ignore case variants").unwrap();
+    }
+    assert_eq!(run(&deeper, &["snapshot"]), "1\n");
+    assert_eq!(run(&nested, &["snapshot"]), "2\n");
+    assert_eq!(run(&root, &["snapshot"]), "1\n");
+    assert_eq!(run(&sibling, &["snapshot"]), "1\n");
+    let report = lineage(&root, &["lineage"]);
+    let files = report["files"].as_object().unwrap();
+    assert_eq!(
+        files.keys().collect::<Vec<_>>(),
+        vec![".gitignore", "onedp.json", "root.txt"]
+    );
+    assert!(lineage(&deeper, &["lineage"])["files"]["subdir/nested.txt"].is_object());
+
+    run(&deeper, &["restore"]);
+    let restored = scratch.path().join("nested-restore-2");
+    assert_eq!(
+        fs::read(restored.join("subdir/nested.txt")).unwrap(),
+        b"child"
+    );
+    assert!(!restored.join("root.txt").exists());
+    assert!(!restored.join(".onedp").exists());
+    fail(&sibling, &["lineage", "2"], "unknown snapshot 2");
+
+    let broken = root.join("previously-uninitialized");
+    fs::create_dir(&broken).unwrap();
+    symlink(sibling.join(".onedp"), broken.join(".onedp")).unwrap();
+    fail(&broken, &["status"], "private directory");
+}
+
+#[test]
+fn etl_requires_explicit_execution_and_records_observed_snapshots() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init"]);
+    fail(&root, &["run"], "set onedp.json command");
+    assert!(run(&root, &["log"]).is_empty());
+    fs::write(
+        root.join("onedp.json"),
+        r#"{"command":["sh","-c","cat input.txt > output.txt"]}"#,
+    )
+    .unwrap();
+    fs::write(root.join("input.txt"), "data").unwrap();
+    run(&root, &["diff"]);
+    assert!(!root.join("output.txt").exists());
+    assert_eq!(run(&root, &["run"]), "Snapshot 2\n");
+    assert_eq!(fs::read(root.join("output.txt")).unwrap(), b"data");
+    let before = lineage(&root, &["lineage", "1"]);
+    let after = lineage(&root, &["lineage"]);
+    assert!(before["files"]["output.txt"].is_null());
+    assert!(after["files"]["output.txt"].is_object());
+    assert_eq!(after["snapshot"]["run"]["before"], 1);
+    assert_eq!(after["snapshot"]["run"]["exit_code"], 0);
+    assert_eq!(after["snapshot"]["run"]["command"][0], "sh");
+
+    fs::write(
+        root.join("onedp.json"),
+        r#"{"command":["sh","-c","exit 7"]}"#,
+    )
+    .unwrap();
+    fail(&root, &["run"], "before snapshot 3 is available");
+    assert!(lineage(&root, &["lineage"])["snapshot"]["run"].is_null());
+    fail(&root, &["lineage", "4"], "unknown snapshot 4");
+}
+
+#[test]
+fn rejected_snapshot_leaves_history_and_catalog_intact() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init"]);
+    run(&root, &["snapshot"]);
+    let oversized = root.join("oversized");
+    File::create(&oversized)
+        .unwrap()
+        .set_len((256 << 20) + 1)
+        .unwrap();
+    fail(&root, &["snapshot"], "storage limit");
+    assert_eq!(lineage(&root, &["lineage"])["snapshot"]["id"], 1);
+    fs::remove_file(oversized).unwrap();
+    assert_eq!(run(&root, &["snapshot"]), "2\n");
+}
+
+#[test]
+fn concurrent_initializers_converge_and_concurrent_snapshots_form_one_history() {
+    let (_scratch, root) = fixture();
+    for command in ["init", "snapshot"] {
+        std::thread::scope(|workers| {
+            let a = workers.spawn(|| run(&root, &[command]));
+            let b = workers.spawn(|| run(&root, &[command]));
+            a.join().unwrap();
+            b.join().unwrap();
+        });
+    }
+    let report = lineage(&root, &["lineage"]);
+    assert_eq!(report["snapshot"]["id"], 2);
+    assert_eq!(report["snapshot"]["parent"], 1);
+    assert_eq!(
+        fs::read_to_string(root.join(".gitignore")).unwrap(),
+        "/.onedp/\n"
+    );
+}
+
+#[test]
+fn incompatible_repositories_keep_their_own_history() {
+    let (_scratch, root) = fixture();
+    fs::create_dir(root.join("objects")).unwrap();
+    fs::write(root.join("catalog.sqlite3"), "legacy catalog sentinel").unwrap();
+    fail(&root, &["init"], "incompatible repository format");
+    fail(
+        &root,
+        &["status"],
+        "Use a separate directory for onedp history",
+    );
+    assert!(!root.join(".onedp").exists());
+    assert_eq!(
+        fs::read(root.join("catalog.sqlite3")).unwrap(),
+        b"legacy catalog sentinel"
+    );
+}
+
+#[test]
+fn restore_never_publishes_partial_output_on_corrupt_bytes() {
+    let (scratch, root) = fixture();
+    run(&root, &["init"]);
+    fs::write(root.join("data"), b"original").unwrap();
+    run(&root, &["snapshot"]);
+
+    let db = rusqlite::Connection::open(root.join(".onedp/history.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE objects SET content = ?1 WHERE id = (SELECT object FROM files WHERE path = 'data')",
+        [&b"corrupt!"[..]],
+    )
+    .unwrap();
+    drop(db);
+
+    fail(&root, &["restore"], "failed verification");
+    assert!(!scratch.path().join("pipeline-restore-1").exists());
+    assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 1);
+    assert_eq!(fs::read(root.join("data")).unwrap(), b"original");
+}
+
+#[test]
+fn ordinary_directories_with_legacy_marker_names_are_versioned() {
+    let (scratch, root) = fixture();
+    run(&root, &["init"]);
+    let ordinary = root.join("ordinary");
+    fs::create_dir(&ordinary).unwrap();
+    let original: [(&str, &[u8]); 3] = [
+        ("catalog.sqlite3", b"catalog input\0"),
+        ("objects", b"ordinary file\xff"),
+        ("payload.csv", b"one,two\r\n"),
+    ];
+    for (name, bytes) in original {
+        fs::write(ordinary.join(name), bytes).unwrap();
+    }
+
+    let legacy = root.join("nested-legacy");
+    fs::create_dir_all(legacy.join("objects")).unwrap();
+    rusqlite::Connection::open(legacy.join("catalog.sqlite3"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE repository (id TEXT PRIMARY KEY, format_version INTEGER NOT NULL);
+             INSERT INTO repository VALUES ('nested-legacy', 1);",
+        )
+        .unwrap();
+    fs::write(legacy.join("objects/data"), b"legacy data").unwrap();
+    fail(
+        &legacy,
+        &["status"],
+        "Use a separate directory for onedp history",
+    );
+
+    let onedp = root.join("nested-onedp");
+    fs::create_dir(&onedp).unwrap();
+    run(&onedp, &["init"]);
+    fs::write(onedp.join("data"), b"onedp data").unwrap();
+
+    let fake = root.join("linked-catalog");
+    fs::create_dir_all(fake.join("objects")).unwrap();
+    symlink(legacy.join("catalog.sqlite3"), fake.join("catalog.sqlite3")).unwrap();
+    fs::write(fake.join("data"), b"ordinary beside link").unwrap();
+
+    let status = run(&ordinary, &["status"]);
+    assert!(status.contains("No snapshots"), "{status}");
+    for (name, _) in original {
+        assert!(
+            status.contains(&format!("A\t\"ordinary/{name}\"")),
+            "{status}"
+        );
+    }
+    assert_eq!(run(&fake, &["status"]), status);
+    assert!(status.contains("A\t\"linked-catalog/data\""));
+    assert!(!status.contains("linked-catalog/catalog.sqlite3"));
+    assert!(!status.contains("nested-legacy/"));
+    assert!(!status.contains("nested-onedp/"));
+
+    assert_eq!(run(&ordinary, &["snapshot"]), "1\n");
+    let files = lineage(&root, &["lineage"]);
+    for (name, bytes) in original {
+        assert_eq!(
+            files["files"][format!("ordinary/{name}")]["size"],
+            bytes.len()
+        );
+    }
+
+    fs::write(ordinary.join("payload.csv"), b"changed\n").unwrap();
+    let status = run(&ordinary, &["status"]);
+    assert!(status.contains("M\t\"ordinary/payload.csv\""), "{status}");
+    assert_eq!(run(&root, &["snapshot"]), "2\n");
+    run(&root, &["restore", "1"]);
+    run(&root, &["restore", "2"]);
+
+    let restored = scratch.path().join("pipeline-restore-1");
+    for (name, bytes) in original {
+        assert_eq!(
+            fs::read(restored.join("ordinary").join(name)).unwrap(),
+            bytes
+        );
+    }
+    assert_eq!(
+        fs::read(
+            scratch
+                .path()
+                .join("pipeline-restore-2/ordinary/payload.csv")
+        )
+        .unwrap(),
+        b"changed\n"
+    );
+    assert_eq!(
+        fs::read(restored.join("linked-catalog/data")).unwrap(),
+        b"ordinary beside link"
+    );
+    assert!(restored
+        .join("linked-catalog/catalog.sqlite3")
+        .symlink_metadata()
+        .is_err());
+    assert!(!restored.join("nested-legacy").exists());
+    assert!(!restored.join("nested-onedp").exists());
+}
+
+fn graph(root: &Path, args: &[&str]) -> Value {
+    let args: Vec<_> = std::iter::once("graph")
+        .chain(args.iter().copied())
+        .collect();
+    lineage(root, &args)
+}
+
+fn graph_config(root: &Path, transformations: Value) {
+    fs::write(
+        root.join("onedp-graph.json"),
+        serde_json::json!({
+            "datasets": [
+                {"id": "demo", "annotations": "instances.json", "images": "images", "transformations": transformations},
+                {"id": "control", "annotations": "instances.json", "images": "images"},
+            ],
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn graph_instances(root: &Path, image_id: i64) {
+    fs::write(
+        root.join("instances.json"),
+        serde_json::json!({
+            "images": [
+                {"id": 1, "file_name": "flip.png"},
+                {"id": 2, "file_name": "color.png"},
+                {"id": 3, "file_name": "control.png"},
+            ],
+            "categories": [
+                {"id": 1, "name": "private category name"},
+                {"id": 2, "name": "another category"},
+            ],
+            "annotations": [
+                {"id": 1, "image_id": image_id, "category_id": 1, "bbox": [0, 0, 1, 1], "extra": "raw payload"},
+                {"id": 2, "image_id": 3, "category_id": 2, "bbox": [0, 0, 1, 1]},
+            ],
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn graph_image(root: &Path, name: &str, rgb: [u8; 6]) {
+    image::save_buffer(
+        root.join("images").join(name),
+        &rgb,
+        2,
+        1,
+        image::ColorType::Rgb8,
+    )
+    .unwrap();
+}
+
+fn graph_item<'a>(result: &'a Value, page: &str, id: &str) -> &'a Value {
+    result[page]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == id)
+        .unwrap_or_else(|| panic!("{id} not found in {result}"))
+}
+
+#[test]
+fn coco_graph_comparison_survives_restart_and_rebuild() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init"]);
+    fs::write(
+        root.join("onedp.json"),
+        r#"{"command":["sh","-c","touch unexpected"]}"#,
+    )
+    .unwrap();
+    fs::create_dir(root.join("images")).unwrap();
+    graph_config(&root, serde_json::json!([]));
+    graph_instances(&root, 1);
+    graph_image(&root, "flip.png", [1, 2, 3, 4, 5, 6]);
+    graph_image(&root, "color.png", [8, 9, 10, 11, 12, 13]);
+    graph_image(&root, "control.png", [20, 21, 22, 23, 24, 25]);
+    run(&root, &["snapshot"]);
+
+    graph_config(
+        &root,
+        serde_json::json!([
+            {"image_id": 1, "kind": "horizontal_flip"},
+            {"image_id": 2, "kind": "color_update"},
+        ]),
+    );
+    graph_instances(&root, 2);
+    graph_image(&root, "flip.png", [4, 5, 6, 1, 2, 3]);
+    graph_image(&root, "color.png", [8, 30, 10, 11, 31, 13]);
+    run(&root, &["snapshot"]);
+
+    // Index only after changing the working tree. Every CLI call opens fresh connections.
+    fs::write(root.join("instances.json"), b"broken").unwrap();
+    fs::remove_dir_all(root.join("images")).unwrap();
+    fail(&root, &["graph", "context", "1"], "graph is missing");
+    assert!(!root.join(".onedp/graph.sqlite3").exists());
+    assert_eq!(graph(&root, &["index", "1"])["extracted"], 4);
+    let incremental = graph(&root, &["index", "2"]);
+    assert_eq!(incremental["extracted"], 3);
+    assert_eq!(incremental["reused"], 5);
+
+    let context = graph(
+        &root,
+        &["context", "2", "--dataset", "demo", "--limit", "1"],
+    );
+    assert_eq!(
+        context["entities"]["items"],
+        serde_json::json!(["demo:image:1"])
+    );
+    assert_eq!(context["entities"]["truncated"], true);
+    let raw_context = run(&root, &["graph", "context", "2"]);
+    for excluded in [
+        "private category name",
+        "raw payload",
+        "bbox",
+        "instances.json",
+        "flip.png",
+        "command",
+    ] {
+        assert!(!raw_context.contains(excluded));
+    }
+
+    let changes_args = ["changes", "1", "2", "--dataset", "demo"];
+    let changes = graph(&root, &changes_args);
+    assert_eq!(changes["changes"]["items"].as_array().unwrap().len(), 3);
+    let flip = graph_item(&changes, "changes", "demo:image:1");
+    assert_eq!(flip["pixel_change"], "changed");
+    assert_eq!(flip["declaration_check"], "matches_horizontal_flip");
+    assert_eq!(flip["cause"], "unknown");
+    let color = graph_item(&changes, "changes", "demo:image:2");
+    assert_eq!(color["declared_transformation"], "color_update");
+    assert_eq!(color["pixel_change"], "changed");
+    let annotation = graph_item(&changes, "changes", "demo:annotation:1");
+    assert_eq!(annotation["row_changed"], true);
+    assert_eq!(annotation["observed_edges_changed"], true);
+
+    let original = graph(&root, &["neighbors", "1", "demo:annotation:1"]);
+    assert_eq!(
+        graph_item(&original, "neighbors", "demo:image:1")["relation"],
+        "annotates"
+    );
+    let updated = graph(&root, &["neighbors", "2", "demo:annotation:1"]);
+    assert_eq!(
+        graph_item(&updated, "neighbors", "demo:image:2")["relation"],
+        "annotates"
+    );
+    let scoped = graph(&root, &["neighbors", "2", "control:annotation:1"]);
+    assert_eq!(
+        graph_item(&scoped, "neighbors", "control:image:2")["relation"],
+        "annotates"
+    );
+
+    let impact = graph(&root, &["impact", "1", "2", "demo:image:1"]);
+    let affected = graph_item(&impact, "affected_neighbors", "demo:annotation:1");
+    assert_eq!(affected["edge_observed_from"], true);
+    assert_eq!(affected["edge_observed_to"], false);
+    let explain = graph(&root, &["explain", "2", "demo:image:2"]);
+    assert_eq!(
+        explain["evidence"]["image_file"]["path"],
+        "images/color.png"
+    );
+    assert_eq!(
+        explain["evidence"]["pixel_dimensions"],
+        serde_json::json!([2, 1])
+    );
+    let reverse = graph(&root, &["changes", "2", "1", "--dataset", "demo"]);
+    assert!(graph_item(&reverse, "changes", "demo:image:1")["declared_transformation"].is_null());
+
+    // Queries leave the immutable history and disposable graph untouched.
+    let graph_path = root.join(".onedp/graph.sqlite3");
+    let history_path = root.join(".onedp/history.sqlite3");
+    let before = (
+        fs::read(&graph_path).unwrap(),
+        fs::read(&history_path).unwrap(),
+    );
+    assert_eq!(graph(&root, &changes_args), changes);
+    assert_eq!(
+        (
+            fs::read(&graph_path).unwrap(),
+            fs::read(&history_path).unwrap()
+        ),
+        before
+    );
+
+    // Build again from empty state in reverse index order.
+    fs::remove_file(&graph_path).unwrap();
+    assert_eq!(graph(&root, &["index", "2", "--rebuild"])["reused"], 0);
+    graph(&root, &["index", "1", "--rebuild"]);
+    assert_eq!(graph(&root, &changes_args), changes);
+    assert_eq!(graph(&root, &["impact", "1", "2", "demo:image:1"]), impact);
+    assert_eq!(
+        graph(
+            &root,
+            &["context", "2", "--dataset", "demo", "--limit", "1"]
+        ),
+        context
+    );
+    assert!(!root.join("unexpected").exists());
+}
+
+#[test]
+fn coco_graph_reports_gaps_and_isolates_pipelines() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init"]);
+    graph_config(&root, serde_json::json!([]));
+    graph_instances(&root, 1);
+    run(&root, &["snapshot"]);
+    graph(&root, &["index", "1"]);
+    let missing_file = graph(&root, &["explain", "1", "demo:image:1"]);
+    assert_eq!(missing_file["presence"], "observed");
+    assert_eq!(missing_file["evidence"]["image_file"]["status"], "missing");
+    assert_eq!(
+        missing_file["evidence"]["image_file"]["digest"],
+        Value::Null
+    );
+
+    fs::write(
+        root.join("instances.json"),
+        r#"{"images":[{"id":1,"file_name":"../escape"},{"id":2,"file_name":"bad.png"},{"id":3,"file_name":"same.png"},{"id":3,"file_name":"duplicate.png"}],"categories":[],"annotations":[{"id":3,"image_id":2,"category_id":9}]}"#,
+    )
+    .unwrap();
+    fs::create_dir(root.join("images")).unwrap();
+    fs::write(root.join("images/bad.png"), b"not a PNG").unwrap();
+    run(&root, &["snapshot"]);
+    graph(&root, &["index", "2"]);
+
+    let invalid = graph(&root, &["explain", "2", "demo:image:1"]);
+    assert_eq!(invalid["presence"], "unknown");
+    assert_eq!(invalid["coverage"]["images"]["coverage"], "partial");
+    let invalid_image = graph(&root, &["explain", "2", "demo:image:2"]);
+    assert_eq!(
+        invalid_image["evidence"]["image_file"]["status"],
+        "pixels_unavailable"
+    );
+    assert_eq!(invalid_image["coverage"]["unresolved_annotations"], 1);
+    let duplicate = graph(&root, &["explain", "2", "demo:image:3"]);
+    assert_eq!(duplicate["presence"], "unknown");
+    let changes = graph(&root, &["changes", "1", "2", "--dataset", "demo"]);
+    assert_eq!(
+        graph_item(&changes, "changes", "demo:image:1")["status"],
+        "unknown"
+    );
+    assert_eq!(
+        graph_item(&changes, "changes", "demo:annotation:1")["status"],
+        "removed"
+    );
+    fs::write(root.join("instances.json"), b"broken JSON").unwrap();
+    run(&root, &["snapshot"]);
+    graph(&root, &["index", "3"]);
+    let malformed = graph(&root, &["explain", "3", "demo:annotation:1"]);
+    assert_eq!(malformed["evidence"]["instances"]["status"], "invalid");
+    assert_eq!(malformed["presence"], "unknown");
+
+    let (_other_scratch, other) = fixture();
+    run(&other, &["init"]);
+    run(&other, &["snapshot"]);
+    fs::copy(
+        root.join(".onedp/graph.sqlite3"),
+        other.join(".onedp/graph.sqlite3"),
+    )
+    .unwrap();
+    fail(
+        &other,
+        &["graph", "context", "1"],
+        "snapshot 1 is not indexed",
+    );
+    assert_eq!(graph(&other, &["index", "1"])["config_status"], "missing");
+    assert_eq!(
+        graph(&other, &["context", "1"])["entities"]["items"],
+        serde_json::json!([])
+    );
+    fail(&other, &["graph", "context", "2"], "unknown snapshot 2");
+    fail(
+        &other,
+        &["graph", "context", "1", "--limit", "101"],
+        "not in",
+    );
+}
+
+fn save_parquet_schema(root: &Path) {
+    use parquet::{file::writer::SerializedFileWriter, schema::parser::parse_message_type};
+    use std::sync::Arc;
+
+    let schema = parse_message_type(
+        "message items { REQUIRED INT64 id; OPTIONAL group meta { OPTIONAL BYTE_ARRAY name (UTF8); } }",
+    )
+    .unwrap();
+    let file = File::create(root.join("items.parquet")).unwrap();
+    SerializedFileWriter::new(file, Arc::new(schema), Default::default())
+        .unwrap()
+        .close()
+        .unwrap();
+}
+
+#[test]
+fn discovers_formats_and_maintains_graph_across_updates() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--graph"]);
+    fs::create_dir(root.join("images")).unwrap();
+    fs::create_dir(root.join("labels")).unwrap();
+    graph_instances(&root, 1);
+    fs::rename(
+        root.join("instances.json"),
+        root.join("labels/instances.json"),
+    )
+    .unwrap();
+    for name in ["flip.png", "color.png", "control.png"] {
+        graph_image(&root, name, [1, 2, 3, 4, 5, 6]);
+    }
+    fs::write(
+        root.join("items.csv"),
+        "id,label,note\n01,\"a,b\",private row\n02,,\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("items.json"),
+        r#"[{"id":1,"label":"private value"},{"id":"two","extra":true},{"id":null}]"#,
+    )
+    .unwrap();
+    save_parquet_schema(&root);
+    fs::write(
+        root.join("onedp.json"),
+        r#"{"command":["sh","-c","touch unexpected"]}"#,
+    )
+    .unwrap();
+
+    assert_eq!(run(&root, &["snapshot"]), "1\n");
+    let report = graph(&root, &["discover"]);
+    assert_eq!(report["snapshot"], 1);
+    assert_eq!(report["config_status"], "missing");
+    assert_eq!(report["scan_truncated"], false);
+    let sources = report["sources"]["items"].as_array().unwrap();
+    let get = |path: &str| sources.iter().find(|item| item["path"] == path).unwrap();
+    let coco = get("labels/instances.json");
+    assert_eq!(coco["status"], "inferred");
+    assert_eq!(coco["images"], "images");
+    assert_eq!(coco["matched_images"], 3);
+    let id = coco["dataset"].as_str().unwrap();
+    let image = format!("{id}:image:1");
+    assert_eq!(
+        graph(&root, &["explain", "1", &image])["presence"],
+        "observed"
+    );
+    let csv = &get("items.csv")["schema"];
+    assert_eq!(csv["sampled_rows"], 2);
+    assert_eq!(csv["fields"][0]["types"], serde_json::json!(["integer"]));
+    assert_eq!(csv["fields"][1]["observed_nullable"], true);
+    let json = &get("items.json")["schema"];
+    assert_eq!(json["sampled_rows"], 3);
+    assert_eq!(
+        json["fields"][1]["types"],
+        serde_json::json!(["integer", "string"])
+    );
+    let parquet = &get("items.parquet")["schema"];
+    assert_eq!(parquet["status"], "declared");
+    assert_eq!(parquet["sampled_rows"], 0);
+    assert_eq!(
+        parquet["fields"][1]["path"],
+        serde_json::json!(["meta", "name"])
+    );
+    assert_eq!(parquet["fields"][1]["definition_level"], 2);
+    assert!(!report.to_string().contains("private row"));
+    assert!(!report.to_string().contains("private value"));
+    assert!(!run(&root, &["graph", "context", "1"]).contains("items.csv"));
+
+    graph_image(&root, "flip.png", [4, 5, 6, 1, 2, 3]);
+    let second = invoke(&root, &["snapshot"]);
+    assert_eq!(String::from_utf8_lossy(&second.stdout), "2\n");
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(stderr.contains("1 extracted, 7 reused"), "{stderr}");
+    graph_instances(&root, 2);
+    fs::rename(
+        root.join("instances.json"),
+        root.join("labels/instances.json"),
+    )
+    .unwrap();
+    let third = invoke(&root, &["snapshot"]);
+    assert_eq!(String::from_utf8_lossy(&third.stdout), "3\n");
+    assert!(String::from_utf8_lossy(&third.stderr).contains("1 extracted, 7 reused"));
+
+    let changes = graph(&root, &["changes", "1", "3", "--dataset", id]);
+    assert_eq!(
+        graph_item(&changes, "changes", &image)["pixel_change"],
+        "changed"
+    );
+    let annotation = format!("{id}:annotation:1");
+    assert_eq!(
+        graph_item(&changes, "changes", &annotation)["observed_edges_changed"],
+        true
+    );
+    let before_rebuild = graph(&root, &["discover", "3"]);
+    fs::remove_file(root.join(".onedp/graph.sqlite3")).unwrap();
+    let direct = graph(&root, &["discover", "3"]);
+    assert_eq!(direct, before_rebuild);
+    assert!(!root.join(".onedp/graph.sqlite3").exists());
+    graph(&root, &["index", "3", "--rebuild"]);
+    graph(&root, &["index", "1", "--rebuild"]);
+    assert_eq!(
+        graph(&root, &["changes", "1", "3", "--dataset", id]),
+        changes
+    );
+    assert_eq!(graph(&root, &["discover", "3"]), before_rebuild);
+    assert!(!root.join("onedp-graph.json").exists());
+    assert!(!root.join("unexpected").exists());
+}
+
+#[test]
+fn discovery_reports_limits_and_graph_failure_keeps_snapshot() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--graph"]);
+    let child = root.join("nested");
+    fs::create_dir(&child).unwrap();
+    run(&child, &["init"]);
+    fs::write(child.join("private.csv"), "hidden\ntrue\n").unwrap();
+    assert_eq!(run(&child, &["snapshot"]), "1\n");
+    assert!(!child.join(".onedp/graph.sqlite3").exists());
+
+    fs::create_dir(root.join("one")).unwrap();
+    fs::create_dir(root.join("two")).unwrap();
+    fs::write(root.join("one/photo.ppm"), b"P3\n1 1\n255\n1 2 3\n").unwrap();
+    fs::write(root.join("two/photo.ppm"), b"P3\n1 1\n255\n4 5 6\n").unwrap();
+    fs::write(
+        root.join("instances.json"),
+        r#"{"images":[{"id":1,"file_name":"photo.ppm"}],"categories":[],"annotations":[]}"#,
+    )
+    .unwrap();
+    let mut oversized = b"PAR1".to_vec();
+    oversized.resize((256 << 10) + 5, 0);
+    oversized.extend_from_slice(&((256u32 << 10) + 1).to_le_bytes());
+    oversized.extend_from_slice(b"PAR1");
+    fs::write(root.join("huge.parquet"), oversized).unwrap();
+    fs::write(
+        root.join("large.csv"),
+        format!("id,label\n{}", "1,hello\n".repeat(10000)),
+    )
+    .unwrap();
+    fs::write(
+        root.join("large.json"),
+        format!("[{}{{\"id\":2}}]", "{\"id\":1},".repeat(10000)),
+    )
+    .unwrap();
+    fs::write(root.join("broken.json"), "[{\"id\":1}, ...]").unwrap();
+    for id in 0..128 {
+        fs::write(root.join(format!("z-{id:03}.csv")), "a,b\n1,2\n").unwrap();
+    }
+
+    // The pipeline can commit while the separate derived graph destination is unusable.
+    let graph_path = root.join(".onedp/graph.sqlite3");
+    fs::create_dir(&graph_path).unwrap();
+    let snapshot = invoke(&root, &["snapshot"]);
+    assert!(snapshot.status.success());
+    assert_eq!(String::from_utf8_lossy(&snapshot.stdout), "1\n");
+    let stderr = String::from_utf8_lossy(&snapshot.stderr);
+    assert!(
+        stderr.contains("snapshot 1 saved, graph maintenance failed"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("onedp graph index 1"), "{stderr}");
+    assert!(run(&root, &["log"]).starts_with("1  "));
+    fs::remove_dir(&graph_path).unwrap();
+    graph(&root, &["index", "1"]);
+    let report = graph(&root, &["discover", "1", "--limit", "100"]);
+    assert_eq!(report["scan_truncated"], true);
+    assert_eq!(report["sources"]["truncated"], true);
+    let sources = report["sources"]["items"].as_array().unwrap();
+    assert_eq!(sources.len(), 100);
+    let get = |path: &str| sources.iter().find(|item| item["path"] == path).unwrap();
+    assert_eq!(get("instances.json")["status"], "ambiguous_image_root");
+    assert!(get("instances.json")["images"].is_null());
+    assert_eq!(get("huge.parquet")["schema"]["status"], "limit_exceeded");
+    assert_eq!(get("broken.json")["schema"]["status"], "partial");
+    for path in ["large.csv", "large.json"] {
+        assert_eq!(get(path)["schema"]["status"], "sampled");
+        assert_eq!(get(path)["schema"]["sampled_rows"], 32);
+        assert_eq!(get(path)["schema"]["truncated"], true);
+    }
+    assert!(!report.to_string().contains("private.csv"));
+    assert_eq!(
+        graph(&root, &["context", "1"])["entities"]["items"],
+        serde_json::json!([])
+    );
+
+    run(&root, &["init", "--no-graph"]);
+    assert_eq!(run(&root, &["snapshot"]), "2\n");
+    fail(
+        &root,
+        &["graph", "context", "2"],
+        "snapshot 2 is not indexed",
+    );
+}
+
+const DBT_MANIFEST: &str = include_str!("fixtures/interop/manifest.json");
+const OPENLINEAGE_EVENTS: &str = include_str!("fixtures/interop/openlineage.jsonl");
+
+fn interop_item<'a>(report: &'a Value, page: &str, key: &str, value: &str) -> &'a Value {
+    report[page]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item[key] == value)
+        .unwrap_or_else(|| panic!("{value:?} not in {page}: {report}"))
+}
+
+#[test]
+fn interoperability_preserves_declared_and_reported_evidence_across_snapshots() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--graph"]);
+    fs::create_dir(root.join("target")).unwrap();
+    fs::write(root.join("target/manifest.json"), DBT_MANIFEST).unwrap();
+    fs::write(root.join("openlineage.jsonl"), OPENLINEAGE_EVENTS).unwrap();
+    let first_event = OPENLINEAGE_EVENTS.lines().next().unwrap();
+    fs::write(
+        root.join("openlineage-replay.json"),
+        format!("[{first_event}]"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("onedp.json"),
+        r#"{"command":["sh","-c","touch unexpected"]}"#,
+    )
+    .unwrap();
+    assert_eq!(run(&root, &["snapshot"]), "1\n");
+
+    let context = graph(&root, &["context", "1"]);
+    assert_eq!(context["interoperability"]["reported_events"], 3);
+    for private in [
+        "retail.daily_orders",
+        "postgres://",
+        "pos.orders",
+        "fixture payload",
+        "manifest.json",
+    ] {
+        assert!(!context.to_string().contains(private));
+    }
+    let report = graph(&root, &["interop", "1"]);
+    let replay = interop_item(&report, "sources", "path", "openlineage.jsonl");
+    assert_eq!(replay["evidence"]["duplicates"], 1);
+    assert_eq!(replay["evidence"]["stripped"], 1);
+    assert_eq!(report["summary"]["sources"], 3);
+    let nodes = report["entities"]["items"].as_array().unwrap();
+    let same_name = nodes
+        .iter()
+        .filter(|node| {
+            node["record"]["kind"] == "dataset"
+                && node["record"]["name"]["name"] == "retail.public.orders"
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(same_name.len(), 2);
+    assert_ne!(same_name[0]["id"], same_name[1]["id"]);
+    assert_ne!(
+        same_name[0]["record"]["name"]["namespace"],
+        same_name[1]["record"]["name"]["namespace"]
+    );
+
+    let run_node = nodes
+        .iter()
+        .find(|node| node["record"]["kind"] == "run")
+        .unwrap();
+    let run_id = run_node["id"].as_str().unwrap();
+    let lifecycle = graph(&root, &["explain", "1", run_id]);
+    assert_eq!(
+        lifecycle["reported_lifecycle"],
+        serde_json::json!({"start_events": 1, "terminal_events": 1})
+    );
+    assert_eq!(lifecycle["record"]["evidence"], "externally_reported");
+
+    let find_resource = |unique_id: &str| {
+        nodes
+            .iter()
+            .find(|node| node["record"]["unique_id"] == unique_id)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+    };
+    let daily = find_resource("model.retail.daily_orders");
+    let stage = find_resource("model.retail.stg_orders");
+    let raw = find_resource("source.retail.pos.orders");
+    let original_neighbors = graph(&root, &["neighbors", "1", daily]);
+    assert_eq!(original_neighbors["neighbors"]["items"][0]["to"], stage);
+    assert_eq!(original_neighbors["record"]["evidence"], "declared");
+
+    let mut manifest: Value = serde_json::from_str(DBT_MANIFEST).unwrap();
+    manifest["nodes"]["model.retail.daily_orders"]["depends_on"]["nodes"] =
+        serde_json::json!(["source.retail.pos.orders", "model.retail.missing"]);
+    fs::write(root.join("target/manifest.json"), manifest.to_string()).unwrap();
+    let second = invoke(&root, &["snapshot"]);
+    assert!(second.status.success());
+    assert_eq!(String::from_utf8_lossy(&second.stdout), "2\n");
+    assert!(String::from_utf8_lossy(&second.stderr).contains("1 extracted, 2 reused"));
+    let second_report = graph(&root, &["interop", "2"]);
+    let source = interop_item(&second_report, "sources", "path", "target/manifest.json");
+    assert_eq!(source["status"], "partial");
+    assert_eq!(source["evidence"]["unresolved"], 1);
+    let impact = graph(&root, &["impact", "1", "2", daily]);
+    let added = interop_item(&impact, "added_edges", "to", raw);
+    assert_eq!(added["relation"], "declared_dependency");
+    assert_eq!(impact["removed_observations"]["items"][0]["to"], stage);
+    let changes = graph(&root, &["changes", "1", "2"]);
+    assert_eq!(
+        changes["interoperability"]["added_edges"]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(graph(&root, &["neighbors", "1", daily]), original_neighbors);
+
+    let export = run(&root, &["graph", "export-openlineage", "2"]);
+    assert!(!export.contains("fixture payload"));
+    let events: Vec<Value> = export
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0]["eventType"], "START");
+    assert_eq!(events[2]["eventType"], "COMPLETE");
+    assert!(events[0].get("outputs").is_none());
+    let first_page = invoke(&root, &["graph", "export-openlineage", "2", "--limit", "1"]);
+    assert!(String::from_utf8_lossy(&first_page.stderr).contains("use --offset 1"));
+    assert_eq!(
+        String::from_utf8_lossy(&first_page.stdout).to_string()
+            + &run(
+                &root,
+                &["graph", "export-openlineage", "2", "--offset", "1"]
+            ),
+        export
+    );
+
+    let (_new_scratch, other) = fixture();
+    run(&other, &["init", "--graph"]);
+    fs::write(other.join("openlineage.jsonl"), &export).unwrap();
+    run(&other, &["snapshot"]);
+    assert_eq!(run(&other, &["graph", "export-openlineage", "1"]), export);
+    assert!(graph(&other, &["explain", "1", daily])["record"].is_null());
+    assert!(!root.join("unexpected").exists());
+
+    let history = root.join(".onedp/history.sqlite3");
+    let before = fs::read(&history).unwrap();
+    fs::remove_file(root.join(".onedp/graph.sqlite3")).unwrap();
+    graph(&root, &["index", "2", "--rebuild"]);
+    graph(&root, &["index", "1", "--rebuild"]);
+    assert_eq!(graph(&root, &["interop", "1"]), report);
+    assert_eq!(graph(&root, &["changes", "1", "2"]), changes);
+    assert_eq!(run(&root, &["graph", "export-openlineage", "2"]), export);
+    assert_eq!(fs::read(&history).unwrap(), before);
+}
+
+#[test]
+fn interoperability_reports_unsupported_malformed_and_limited_artifacts() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--graph"]);
+    fs::write(
+        root.join("manifest.json"),
+        r#"{"metadata":{"dbt_schema_version":"https://schemas.getdbt.com/dbt/manifest/v11.json"}}"#,
+    )
+    .unwrap();
+    fs::create_dir(root.join("valid")).unwrap();
+    fs::write(root.join("valid/manifest.json"), DBT_MANIFEST).unwrap();
+    let mut event: Value =
+        serde_json::from_str(OPENLINEAGE_EVENTS.lines().nth(2).unwrap()).unwrap();
+    let terminal = event.to_string();
+    event["eventTime"] = serde_json::json!("this timestamp is invalid");
+    let invalid_time = event.to_string();
+    event["schemaURL"] = serde_json::json!("https://example.net/unknown#/definitions/RunEvent");
+    fs::write(
+        root.join("openlineage-mixed.jsonl"),
+        format!("bad bytes\n{invalid_time}\n{event}\n{terminal}\n"),
+    )
+    .unwrap();
+    fs::write(root.join("openlineage-invalid.json"), "{").unwrap();
+    let oversized = File::create(root.join("openlineage-large.jsonl")).unwrap();
+    oversized.set_len((8 << 20) + 1).unwrap();
+    let child = root.join("child");
+    fs::create_dir(&child).unwrap();
+    run(&child, &["init", "--graph"]);
+    fs::write(child.join("openlineage.jsonl"), OPENLINEAGE_EVENTS).unwrap();
+    run(&child, &["snapshot"]);
+    run(&root, &["snapshot"]);
+    let report = graph(&root, &["interop", "1", "--limit", "100"]);
+    for (path, expected) in [
+        ("manifest.json", "unsupported"),
+        ("valid/manifest.json", "available"),
+        ("openlineage-invalid.json", "invalid"),
+        ("openlineage-large.jsonl", "limit_exceeded"),
+        ("openlineage-mixed.jsonl", "partial"),
+    ] {
+        assert_eq!(
+            interop_item(&report, "sources", "path", path)["status"],
+            expected
+        );
+    }
+    assert!(!report.to_string().contains("child/"));
+    let mixed = interop_item(&report, "sources", "path", "openlineage-mixed.jsonl");
+    assert_eq!(mixed["evidence"]["invalid"], 2);
+    assert_eq!(mixed["evidence"]["unsupported"], 1);
+    assert_eq!(mixed["evidence"]["accepted"], 1);
+    let run_node = report["entities"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["record"]["kind"] == "run")
+        .unwrap();
+    let run_id = run_node["id"].as_str().unwrap();
+    let explained = graph(&root, &["explain", "1", run_id]);
+    assert_eq!(
+        explained["reported_lifecycle"],
+        serde_json::json!({"start_events":0,"terminal_events":1})
+    );
+    let output = invoke(&root, &["graph", "export-openlineage", "1"]);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("export has evidence gaps"));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).lines().count(), 1);
+
+    let (_separate_scratch, static_only) = fixture();
+    run(&static_only, &["init", "--graph"]);
+    fs::write(static_only.join("manifest.json"), DBT_MANIFEST).unwrap();
+    run(&static_only, &["snapshot"]);
+    assert!(run(&static_only, &["graph", "export-openlineage", "1"]).is_empty());
+}
+
+#[test]
+fn interop_routing_preserves_coco_datasets_named_dbt_and_ol() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--graph"]);
+    fs::create_dir(root.join("images")).unwrap();
+    graph_instances(&root, 1);
+    graph_image(&root, "flip.png", [1, 2, 3, 4, 5, 6]);
+    let datasets = ["dbt", "ol"].map(
+        |id| serde_json::json!({"id": id, "annotations": "instances.json", "images": "images"}),
+    );
+    fs::write(
+        root.join("onedp-graph.json"),
+        serde_json::json!({"datasets": datasets}).to_string(),
+    )
+    .unwrap();
+    fs::write(root.join("manifest.json"), DBT_MANIFEST).unwrap();
+    fs::write(root.join("openlineage.jsonl"), OPENLINEAGE_EVENTS).unwrap();
+    run(&root, &["snapshot"]);
+
+    // Simulate the old projection shape that has COCO records only.
+    let db = rusqlite::Connection::open(root.join(".onedp/graph.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE graphs SET extractor = 'graph/3', payload = json_remove(payload, '$.interoperability')",
+        [],
+    ).unwrap();
+    drop(db);
+    fail(
+        &root,
+        &["graph", "interop", "1"],
+        "no interoperability projection",
+    );
+
+    let compatible_queries = || {
+        for dataset in ["dbt", "ol"] {
+            let image = format!("{dataset}:image:1");
+            let annotation = format!("{dataset}:annotation:1");
+            let category = format!("{dataset}:category:1");
+            let explained = graph(&root, &["explain", "1", &image]);
+            assert_eq!(explained["presence"], "observed");
+            assert_eq!(
+                explained["evidence"]["image_file"]["path"],
+                "images/flip.png"
+            );
+            let neighbors = graph(&root, &["neighbors", "1", &category]);
+            assert_eq!(neighbors["neighbors"]["items"][0]["id"], annotation);
+            let impact = graph(&root, &["impact", "1", "1", &annotation]);
+            assert_eq!(impact["from_presence"], "observed");
+            assert_eq!(impact["to_presence"], "observed");
+        }
+    };
+    compatible_queries();
+    graph(&root, &["index", "1"]);
+    compatible_queries();
+
+    let report = graph(&root, &["interop", "1"]);
+    for prefix in ["dbt:resource:", "ol:event:"] {
+        let id = report["entities"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["id"].as_str())
+            .find(|id| id.starts_with(prefix))
+            .unwrap();
+        assert_eq!(graph(&root, &["explain", "1", id])["record"]["id"], id);
+        assert!(graph(&root, &["neighbors", "1", id])["neighbors"]["items"].is_array());
+        assert_eq!(
+            graph(&root, &["impact", "1", "1", id])["to_record"]["id"],
+            id
+        );
+    }
+}
+
+#[test]
+fn interop_export_warns_when_only_extensions_are_stripped() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--graph"]);
+    let input = OPENLINEAGE_EVENTS.lines().next().unwrap();
+    fs::write(root.join("openlineage.json"), input).unwrap();
+    run(&root, &["snapshot"]);
+    let report = graph(&root, &["interop", "1"]);
+    let source = interop_item(&report, "sources", "path", "openlineage.json");
+    assert_eq!(source["status"], "available");
+    assert_eq!(source["evidence"]["stripped"], 1);
+
+    let export = invoke(&root, &["graph", "export-openlineage", "1"]);
+    assert!(export.status.success());
+    let stdout = String::from_utf8_lossy(&export.stdout);
+    assert_eq!(stdout.lines().count(), 1);
+    let event: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(event["eventType"], "START");
+    assert!(event["inputs"][0].get("facets").is_none());
+    let stderr = String::from_utf8_lossy(&export.stderr);
+    assert!(stderr.contains("export has evidence gaps"), "{stderr:?}");
+    assert!(!stderr.contains("fixture payload"));
+}
+
+#[test]
+fn interop_provenance_only_changes_distinguish_equal_source_counts() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--graph"]);
+    let event = OPENLINEAGE_EVENTS.lines().next().unwrap();
+    let steady = "openlineage.jsonl";
+    let former = "openlineage-sensitive-former.json";
+    let replacement = "openlineage-sensitive-replacement.json";
+    fs::write(root.join(steady), format!("{event}\n")).unwrap();
+    fs::write(root.join(former), event).unwrap();
+    run(&root, &["snapshot"]);
+    fs::rename(root.join(former), root.join(replacement)).unwrap();
+    run(&root, &["snapshot"]);
+
+    let report = graph(&root, &["interop", "1"]);
+    let event_id = interop_item(&report, "entities", "kind", "event")["id"]
+        .as_str()
+        .unwrap();
+    let changes = graph(&root, &["changes", "1", "2", "--limit", "1"]);
+    let changed = interop_item(
+        &changes["interoperability"],
+        "changed_entities",
+        "id",
+        event_id,
+    );
+    let before = &changed["from"]["provenance"];
+    let after = &changed["to"]["provenance"];
+    assert_ne!(before, after);
+    assert_eq!(before["source_count"], 2);
+    assert_eq!(after["source_count"], 2);
+    for evidence in [before, after] {
+        assert_eq!(evidence["source_set_digest"].as_str().unwrap().len(), 64);
+    }
+    let impact = graph(&root, &["impact", "1", "2", event_id, "--limit", "1"]);
+    assert_eq!(&impact["from_record"]["provenance"], before);
+    assert_eq!(&impact["to_record"]["provenance"], after);
+    for response in [changes.to_string(), impact.to_string()] {
+        for private in [former, replacement, steady, "fixture payload"] {
+            assert!(!response.contains(private));
+        }
+    }
+}
+
+#[test]
+fn manifest_page_does_not_decode_rows_outside_its_bounds() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init"]);
+    run(&root, &["snapshot"]);
+    for path in ["x", "y", "z"] {
+        fs::write(root.join(path), path).unwrap();
+    }
+    run(&root, &["snapshot"]);
+    let db = rusqlite::Connection::open(root.join(".onedp/history.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE files SET size=-1 WHERE snapshot=2 AND path IN ('x','z')",
+        [],
+    )
+    .unwrap();
+    let diff = run(&root, &["diff", "1", "2", "--after", "x", "--limit", "1"]);
+    assert!(diff.starts_with("A\t\"y\""));
+    assert_eq!(diff.lines().count(), 1);
+    let page = lineage(&root, &["lineage", "2", "--after", "x", "--limit", "1"]);
+    let files = page["files"].as_object().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files["y"]["size"], 1);
+    assert!(!invoke(&root, &["lineage", "2"]).status.success());
+}
+
+#[test]
+fn blocked_output_allows_snapshot_and_resumes_the_original_result() {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    run(&root, &["snapshot"]);
+    for i in 0..4000 {
+        fs::write(root.join(format!("file-{i:04}")), []).unwrap();
+    }
+    run(&root, &["snapshot"]);
+    // Leave enough pending output to fill a pipe on both supported platforms.
+    for (i, args) in [vec!["lineage"], vec!["diff", "1", "2"], vec!["diff", "1"]]
+        .into_iter()
+        .enumerate()
+    {
+        let expected = run(&root, &args);
+        assert!(expected.len() > 256 * 1024);
+        let mut reader = Command::new(env!("CARGO_BIN_EXE_onedp"))
+            .args(args)
+            .current_dir(&root)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = reader.stdout.take().unwrap();
+        let mut actual = vec![0; 32 * 1024];
+        pipe.read_exact(&mut actual).unwrap();
+        assert_eq!(actual, expected.as_bytes()[..actual.len()]);
+        fs::write(root.join(format!("concurrent-{i}")), b"new version").unwrap();
+        assert_eq!(run(&root, &["snapshot"]).trim(), (i + 3).to_string());
+        assert!(reader.try_wait().unwrap().is_none());
+        pipe.read_to_end(&mut actual).unwrap();
+        assert!(reader.wait().unwrap().success());
+        assert_eq!(actual, expected.as_bytes());
+    }
+}
+
+#[test]
+fn restore_path_recovers_only_the_pinned_object() {
+    let (scratch, root) = fixture();
+    run(&root, &["init"]);
+    fs::create_dir(root.join("ledger")).unwrap();
+    let path = "ledger/transactions.bin";
+    let input = root.join(path);
+    let content: Vec<u8> = (0..140_000).map(|n| (n % 251) as u8).collect();
+    fs::write(&input, &content).unwrap();
+    fs::set_permissions(&input, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(root.join("broken"), b"wrong").unwrap();
+    run(&root, &["snapshot"]);
+    fs::write(&input, []).unwrap();
+    fs::set_permissions(&input, fs::Permissions::from_mode(0o644)).unwrap();
+    run(&root, &["snapshot"]);
+
+    let db = rusqlite::Connection::open(root.join(".onedp/history.sqlite3")).unwrap();
+    db.execute("UPDATE objects SET content=x'7878787878' WHERE id=(SELECT object FROM files WHERE snapshot=1 AND path='broken')", []).unwrap();
+    db.execute("UPDATE files SET size=-1 WHERE path='onedp.json'", [])
+        .unwrap();
+
+    let target = scratch.path().join("november");
+    let to = target.to_str().unwrap();
+    run(&root, &["restore", "1", "--path", path, "--to", to]);
+    assert_eq!(fs::read(&target).unwrap(), content);
+    assert_eq!(
+        target.metadata().unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    fail(
+        &root,
+        &["restore", "2", "--path", path, "--to", to],
+        "already exists",
+    );
+    assert_eq!(fs::read(&target).unwrap(), content);
+    fs::remove_file(&target).unwrap();
+    run(&root, &["restore", "--path", path, "--to", to]);
+    assert!(fs::read(&target).unwrap().is_empty());
+    assert_eq!(
+        target.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    fs::remove_file(&target).unwrap();
+
+    fail(
+        &root,
+        &["restore", "1", "--path", "broken", "--to", to],
+        "failed verification",
+    );
+    db.execute(
+        "UPDATE files SET size=size+1 WHERE snapshot=1 AND path=?1",
+        [path],
+    )
+    .unwrap();
+    fail(
+        &root,
+        &["restore", "1", "--path", path, "--to", to],
+        "failed verification",
+    );
+    fail(
+        &root,
+        &["restore", "1", "--path", "missing", "--to", to],
+        "not found",
+    );
+    fail(
+        &root,
+        &["restore", "99", "--path", path, "--to", to],
+        "unknown snapshot",
+    );
+    assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn restore_path_requires_safe_source_and_new_external_file() {
+    let (scratch, root) = fixture();
+    run(&root, &["init"]);
+    run(&root, &["snapshot"]);
+    let target = scratch.path().join("out");
+    let to = target.to_str().unwrap();
+    for path in [
+        "../onedp.json",
+        "/onedp.json",
+        ".git/config",
+        ".onedp/x",
+        "a//b",
+        "./onedp.json",
+    ] {
+        fail(
+            &root,
+            &["restore", "--path", path, "--to", to],
+            "invalid snapshot path",
+        );
+    }
+    fail(&root, &["restore", "--path", "onedp.json"], "--to");
+    fail(
+        &root,
+        &["restore", "--path", "onedp.json", "--to", "inside"],
+        "outside initialized",
+    );
+    assert!(!target.exists());
+    symlink(root.join("untouched"), &target).unwrap();
+    fail(
+        &root,
+        &["restore", "--path", "onedp.json", "--to", to],
+        "already exists",
+    );
+    assert!(target.is_symlink());
+    assert!(!root.join("untouched").exists());
+}
+
+#[test]
+fn concurrent_single_file_restores_publish_one_winner() {
+    let (scratch, root) = fixture();
+    run(&root, &["init"]);
+    for value in ["first", "second"] {
+        fs::write(root.join("ledger"), value).unwrap();
+        run(&root, &["snapshot"]);
+    }
+    let target = scratch.path().join("winner");
+    let children: Vec<_> = ["1", "2"]
+        .iter()
+        .map(|id| {
+            Command::new(env!("CARGO_BIN_EXE_onedp"))
+                .current_dir(&root)
+                .args(["restore", id, "--path", "ledger", "--to"])
+                .arg(&target)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let results: Vec<_> = children
+        .into_iter()
+        .map(|mut child| child.wait().unwrap().success())
+        .collect();
+    assert!(results[0] ^ results[1]);
+    assert_eq!(
+        fs::read_to_string(target).unwrap(),
+        if results[0] { "first" } else { "second" }
+    );
+    assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 2);
+}

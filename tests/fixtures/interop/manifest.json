@@ -1,0 +1,114 @@
+{
+  "metadata": {
+    "dbt_schema_version": "https://schemas.getdbt.com/dbt/manifest/v12.json",
+    "dbt_version": "1.11.6",
+    "project_name": "retail",
+    "project_id": "1011bc4b4457f8b2c2e5505446a741af",
+    "generated_at": "2026-04-02T09:00:00Z",
+    "adapter_type": "postgres"
+  },
+  "nodes": {
+    "model.retail.stg_orders": {
+      "database": "retail",
+      "schema": "analytics",
+      "name": "stg_orders",
+      "resource_type": "model",
+      "package_name": "retail",
+      "path": "stg_orders.sql",
+      "original_file_path": "models/stg_orders.sql",
+      "unique_id": "model.retail.stg_orders",
+      "fqn": [
+        "retail",
+        "stg_orders"
+      ],
+      "alias": "stg_orders",
+      "checksum": {
+        "name": "sha256",
+        "checksum": "7c99fc09f8550976ee7506f5d08842cefb54bcf082bdd83382a17c5c28b5e4569"
+      },
+      "depends_on": {
+        "macros": [],
+        "nodes": [
+          "source.retail.pos.orders"
+        ]
+      },
+      "raw_code": "select * from {{ source('pos', 'orders') }}"
+    },
+    "model.retail.daily_orders": {
+      "database": "retail",
+      "schema": "analytics",
+      "name": "daily_orders",
+      "resource_type": "model",
+      "package_name": "retail",
+      "path": "daily_orders.sql",
+      "original_file_path": "models/daily_orders.sql",
+      "unique_id": "model.retail.daily_orders",
+      "fqn": [
+        "retail",
+        "daily_orders"
+      ],
+      "alias": "daily_orders",
+      "checksum": {
+        "name": "sha256",
+        "checksum": "7c99fc09f8550976ee7506f5d08842cefb54bcf082bdd83382a17c5c28b5e4569"
+      },
+      "depends_on": {
+        "macros": [],
+        "nodes": [
+          "model.retail.stg_orders"
+        ]
+      },
+      "raw_code": "select received_at::date, count(*) from {{ ref('stg_orders') }} group by 1"
+    }
+  },
+  "sources": {
+    "source.retail.pos.orders": {
+      "database": "retail",
+      "schema": "public",
+      "name": "orders",
+      "resource_type": "source",
+      "package_name": "retail",
+      "path": "sources.yml",
+      "original_file_path": "models/sources.yml",
+      "unique_id": "source.retail.pos.orders",
+      "fqn": [
+        "retail",
+        "pos",
+        "orders"
+      ],
+      "source_name": "pos",
+      "source_description": "Point-of-sale order feed",
+      "loader": "postgres",
+      "identifier": "orders"
+    }
+  },
+  "parent_map": {
+    "model.retail.stg_orders": [
+      "source.retail.pos.orders"
+    ],
+    "model.retail.daily_orders": [
+      "model.retail.stg_orders"
+    ],
+    "source.retail.pos.orders": []
+  },
+  "child_map": {
+    "model.retail.stg_orders": [
+      "model.retail.daily_orders"
+    ],
+    "model.retail.daily_orders": [],
+    "source.retail.pos.orders": [
+      "model.retail.stg_orders"
+    ]
+  },
+  "macros": {},
+  "docs": {},
+  "exposures": {},
+  "metrics": {},
+  "groups": {},
+  "selectors": {},
+  "disabled": {},
+  "group_map": {},
+  "saved_queries": {},
+  "semantic_models": {},
+  "unit_tests": {}
+}
