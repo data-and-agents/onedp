@@ -284,13 +284,14 @@ fn corrupt_object(root: &Path, path: &str) {
     let db = rusqlite::Connection::open(root.join(".onedp/history.sqlite3")).unwrap();
     let record = lineage(root, &["lineage", "1"]);
     let digest = record["files"][path]["digest"].as_str().unwrap();
-    let (pack, offset): (String, u64) = db
+    let (pack, offset): (String, i64) = db
         .query_row(
             "SELECT pack,offset FROM objects WHERE digest=?1",
             [digest],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
+    let offset = u64::try_from(offset).unwrap();
     File::options()
         .write(true)
         .open(root.join(".onedp/packs").join(pack))
@@ -1586,7 +1587,7 @@ fn legacy_blob_history_remains_writable_without_migration() {
     .unwrap();
     db.execute(
         "INSERT INTO files VALUES(1,'data.csv',1,?1,0)",
-        [original.len()],
+        [i64::try_from(original.len()).unwrap()],
     )
     .unwrap();
     run(&root, &["init"]);
