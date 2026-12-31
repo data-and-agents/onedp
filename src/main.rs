@@ -100,6 +100,9 @@ enum Command {
     Snapshot {
         #[arg(short, long, default_value = "Snapshot")]
         message: String,
+        /// Allow snapshotting files that match the built-in secret deny list.
+        #[arg(long)]
+        allow_secret: bool,
     },
     /// List changes since the latest snapshot.
     Status,
@@ -137,7 +140,11 @@ enum Command {
     #[command(subcommand)]
     Graph(graph::Command),
     /// Run the command in onedp.json with your permissions.
-    Run,
+    Run {
+        /// Allow snapshotting files that match the built-in secret deny list.
+        #[arg(long)]
+        allow_secret: bool,
+    },
 }
 
 #[derive(clap::Args)]
@@ -201,8 +208,11 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
     let mut pipeline = Pipeline::discover(&cwd)?;
     match command {
         Command::Init { .. } | Command::Graph(_) => unreachable!(),
-        Command::Snapshot { message } => {
-            let id = pipeline.snapshot(&message)?;
+        Command::Snapshot {
+            message,
+            allow_secret,
+        } => {
+            let id = pipeline.snapshot(&message, allow_secret)?;
             if json {
                 write_json(&mut out, serde_json::json!({ "snapshot": id }))?;
             } else {
@@ -307,8 +317,8 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
         Command::Lineage { snapshot, page } => {
             pipeline.lineage(snapshot, &page.after, page.limit, out)?
         }
-        Command::Run => {
-            let outcome = pipeline.run(json)?;
+        Command::Run { allow_secret } => {
+            let outcome = pipeline.run(json, allow_secret)?;
             if json {
                 write_json(
                     &mut out,

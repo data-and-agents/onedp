@@ -166,7 +166,7 @@ pub(crate) fn root(db: &Connection, id: i64) -> Result<String> {
 fn load(db: &Connection, hash: &str) -> Result<Page> {
     let mut statement =
         db.prepare_cached("SELECT body FROM manifest_pages WHERE hash=?1 AND length(body)<=?2")?;
-    let mut rows = statement.query(params![hash, MAX_PAGE_BYTES])?;
+    let mut rows = statement.query(params![hash, i64::try_from(MAX_PAGE_BYTES)?])?;
     let row = rows.next()?.ok_or("missing or oversized manifest page")?;
     let bytes = row.get_ref(0)?.as_blob()?;
     if digest(bytes) != hash {
@@ -447,7 +447,7 @@ mod tests {
                     params![
                         path,
                         db.last_insert_rowid(),
-                        version.size,
+                        i64::try_from(version.size).unwrap(),
                         version.executable
                     ],
                 )
