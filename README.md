@@ -2,7 +2,7 @@
 
 `onedp` saves local pipeline files as numbered snapshots. Compare snapshots,
 restore a file or a full tree, and query dataset and lineage evidence from saved
-files. Each pipeline keeps its history in a local SQLite database.
+files. Each pipeline keeps its history in a local SQLite catalog and immutable content packs.
 
 ## Install from source
 
@@ -69,8 +69,8 @@ See the [COCO graph guide and optional Codex skill](docs/onedp-graph.md) and the
   They skip symlinks, Git metadata, onedp state, and nested pipelines. Keep
   secrets outside the pipeline directory.
 - Save a stable tree. Capture cannot freeze changes from editors or other
-  processes. Stop writers before backing up the pipeline and its
-  `.onedp/history.sqlite3` database together.
+  processes. Stop writers before backing up the pipeline, including its entire
+  `.onedp` directory.
 - A file can be up to 256 MiB, a tree up to 1 GiB, and a history database up to
   4 GiB. Restore preserves file bytes and the owner executable bit. See the
   [local storage and lineage guide](docs/onedp-local.md).

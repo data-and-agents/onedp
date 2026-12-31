@@ -12,7 +12,7 @@ use std::{
 };
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
-const MAX_FILES: usize = 16;
+pub(super) const MAX_FILES: usize = 16;
 const MAX_FILE: u64 = 8 << 20;
 const MAX_TOTAL: u64 = 32 << 20;
 const MAX_RECORDS: usize = 512;

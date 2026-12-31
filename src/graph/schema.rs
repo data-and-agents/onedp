@@ -1,6 +1,6 @@
+use crate::pack::Payload;
 use crate::Result;
 use parquet::file::metadata::ParquetMetaDataReader;
-use rusqlite::blob::Blob;
 use serde::{
     de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor},
     Deserialize, Deserializer, Serialize,
@@ -91,7 +91,7 @@ impl Schema {
     }
 }
 
-pub(super) fn probe(format: Format, blob: &Blob<'_>) -> Result<Schema> {
+pub(super) fn probe(format: Format, blob: &Payload<'_>) -> Result<Schema> {
     if let Format::Parquet = format {
         return parquet(blob);
     }
@@ -327,7 +327,7 @@ fn json(bytes: &[u8], clipped: bool) -> Schema {
     schema
 }
 
-fn parquet(blob: &Blob<'_>) -> Result<Schema> {
+fn parquet(blob: &Payload<'_>) -> Result<Schema> {
     let mut schema = Schema::new(Format::Parquet, Status::Invalid);
     if blob.len() < 12 {
         return Ok(schema);

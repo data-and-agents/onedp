@@ -1,6 +1,6 @@
 use super::{
-    interop, load, open, valid_dataset, Command, Coverage, Dataset, Graph, Image, Transformation,
-    EXTRACTOR,
+    interop, load, open, valid_dataset, Command, Coverage, Dataset, Graph, Image, Scope,
+    Transformation, EXTRACTOR,
 };
 use crate::{pipeline::Pipeline, Result};
 use rusqlite::OpenFlags;
@@ -159,7 +159,7 @@ pub(super) fn execute(pipeline: &Pipeline, command: Command) -> Result<Value> {
             unreachable!()
         }
         Command::Interop { snapshot, limit } => {
-            let graph = load(pipeline, &tx, snapshot)?;
+            let graph = load(pipeline, &tx, snapshot, Scope::Interop)?;
             let mut response = graph.interop(snapshot)?.list(limit);
             response["snapshot"] = json!(snapshot);
             response
@@ -174,7 +174,7 @@ pub(super) fn execute(pipeline: &Pipeline, command: Command) -> Result<Value> {
             ref entity,
             limit,
         } if interop::recognizes(entity) => {
-            let graph = load(pipeline, &tx, snapshot)?;
+            let graph = load(pipeline, &tx, snapshot, Scope::Interop)?;
             let mut response = graph.interop(snapshot)?.explain(
                 entity,
                 limit,
@@ -188,8 +188,13 @@ pub(super) fn execute(pipeline: &Pipeline, command: Command) -> Result<Value> {
             dataset,
             limit,
         } => {
-            let graph = load(pipeline, &tx, snapshot)?;
             let selection = select(dataset.as_deref())?;
+            let graph = load(
+                pipeline,
+                &tx,
+                snapshot,
+                selection.map_or(Scope::All, Scope::Dataset),
+            )?;
             let selected = graph
                 .datasets
                 .iter()
@@ -229,8 +234,8 @@ pub(super) fn execute(pipeline: &Pipeline, command: Command) -> Result<Value> {
             entity,
             limit,
         } => {
-            let graph = load(pipeline, &tx, snapshot)?;
             let entity = Entity::parse(&entity)?;
+            let graph = load(pipeline, &tx, snapshot, Scope::Dataset(entity.dataset))?;
             let mut result = single(&graph, snapshot, &entity, limit);
             let dataset = graph.datasets.get(entity.dataset);
             let image = dataset.and_then(|dataset| image(dataset, entity.key));
@@ -249,8 +254,9 @@ pub(super) fn execute(pipeline: &Pipeline, command: Command) -> Result<Value> {
             entity,
             limit,
         } => {
-            let graph = load(pipeline, &tx, snapshot)?;
-            single(&graph, snapshot, &Entity::parse(&entity)?, limit)
+            let entity = Entity::parse(&entity)?;
+            let graph = load(pipeline, &tx, snapshot, Scope::Dataset(entity.dataset))?;
+            single(&graph, snapshot, &entity, limit)
         }
         Command::Changes {
             from,
@@ -258,8 +264,10 @@ pub(super) fn execute(pipeline: &Pipeline, command: Command) -> Result<Value> {
             dataset,
             limit,
         } => {
-            let old = load(pipeline, &tx, from)?;
-            let new = load(pipeline, &tx, to)?;
+            let selection = select(dataset.as_deref())?;
+            let scope = selection.map_or(Scope::All, Scope::Dataset);
+            let old = load(pipeline, &tx, from, scope)?;
+            let new = load(pipeline, &tx, to, scope)?;
             let declaration_applies = pipeline.snapshot_parent(to)? == Some(from);
             let names: BTreeSet<_> = old
                 .datasets
@@ -267,7 +275,6 @@ pub(super) fn execute(pipeline: &Pipeline, command: Command) -> Result<Value> {
                 .chain(new.datasets.keys())
                 .filter(|id| dataset.as_ref().is_none_or(|name| name == *id))
                 .collect();
-            let selection = select(dataset.as_deref())?;
             let changes = names.iter().flat_map(|id| {
                 let before = old.datasets.get(*id);
                 let after = new.datasets.get(*id);
@@ -310,8 +317,8 @@ pub(super) fn execute(pipeline: &Pipeline, command: Command) -> Result<Value> {
             entity,
             limit,
         } if interop::recognizes(&entity) => {
-            let old = load(pipeline, &tx, from)?;
-            let new = load(pipeline, &tx, to)?;
+            let old = load(pipeline, &tx, from, Scope::Interop)?;
+            let new = load(pipeline, &tx, to, Scope::Interop)?;
             let mut response = old
                 .interop(from)?
                 .impact(new.interop(to)?, &entity, limit)?;
@@ -326,8 +333,8 @@ pub(super) fn execute(pipeline: &Pipeline, command: Command) -> Result<Value> {
             limit,
         } => {
             let entity = Entity::parse(&entity)?;
-            let old = load(pipeline, &tx, from)?;
-            let new = load(pipeline, &tx, to)?;
+            let old = load(pipeline, &tx, from, Scope::Dataset(entity.dataset))?;
+            let new = load(pipeline, &tx, to, Scope::Dataset(entity.dataset))?;
             let declaration_applies = pipeline.snapshot_parent(to)? == Some(from);
             let before = old.datasets.get(entity.dataset);
             let after = new.datasets.get(entity.dataset);

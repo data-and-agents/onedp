@@ -3,6 +3,7 @@ mod discovery;
 mod interop;
 mod query;
 mod schema;
+mod versioned;
 
 use crate::{
     pipeline::{Files, Pipeline, Version},
@@ -114,6 +115,23 @@ struct Graph {
     interoperability: Option<interop::Interop>,
 }
 
+trait Paths {
+    fn contains(&self, path: &str) -> Result<bool>;
+    fn matching(&self, name: &str, visit: &mut dyn FnMut(&str) -> Result<()>) -> Result<()>;
+}
+
+impl Paths for Files {
+    fn contains(&self, path: &str) -> Result<bool> {
+        Ok(self.contains_key(path))
+    }
+    fn matching(&self, name: &str, visit: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+        for path in self.keys().filter(|p| p.ends_with(name)) {
+            visit(path)?;
+        }
+        Ok(())
+    }
+}
+
 impl Graph {
     fn interop(&self, snapshot: i64) -> Result<&interop::Interop> {
         self.interoperability.as_ref().ok_or_else(|| format!(
@@ -175,7 +193,7 @@ struct Config {
     datasets: Vec<DatasetConfig>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DatasetConfig {
     id: String,
@@ -185,7 +203,7 @@ struct DatasetConfig {
     transformations: Vec<Declaration>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Declaration {
     image_id: i64,
@@ -251,7 +269,7 @@ pub(crate) fn execute(pipeline: &Pipeline, command: Command) -> Result<()> {
     } = command
     {
         let db = open(pipeline, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let graph = load(pipeline, &db, snapshot)?;
+        let graph = load(pipeline, &db, snapshot, Scope::Interop)?;
         let evidence = graph.interop(snapshot)?;
         let (emitted, remaining) = evidence.export(offset, limit, std::io::stdout().lock())?;
         if emitted == 0 {
@@ -305,6 +323,35 @@ fn fingerprint(files: &Files) -> Result<String> {
 }
 
 fn discover(pipeline: &Pipeline, snapshot: i64, limit: u32) -> Result<Value> {
+    let (config_status, report) = if let Some(root) = pipeline.manifest_root(snapshot)? {
+        let mut result = None;
+        if pipeline.graph_path().try_exists()? {
+            let db = open(pipeline, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            result = versioned::discovery(&db, snapshot, &root)?;
+            if result.is_none() && has_legacy(&db, snapshot)? {
+                result =
+                    read_projection(&db, snapshot, &pipeline.snapshot_files(snapshot)?, false)?
+                        .map(|g| (g.config.status, g.discovery));
+            }
+        }
+        match result {
+            Some(report) => report,
+            None => versioned::cold_discovery(pipeline, snapshot)?,
+        }
+    } else {
+        legacy_discovery(pipeline, snapshot)?
+    };
+    Ok(json!({
+        "schema_version": 1, "snapshot": snapshot, "extractor": EXTRACTOR,
+        "config_status": config_status, "scan_truncated": report.truncated,
+        "sources": query::page(report.sources, limit),
+    }))
+}
+
+fn legacy_discovery(
+    pipeline: &Pipeline,
+    snapshot: i64,
+) -> Result<(SourceStatus, discovery::Report)> {
     let files = pipeline.snapshot_files(snapshot)?;
     let indexed = if pipeline.graph_path().try_exists()? {
         let db = open(pipeline, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -312,7 +359,7 @@ fn discover(pipeline: &Pipeline, snapshot: i64, limit: u32) -> Result<Value> {
     } else {
         None
     };
-    let (config_status, report) = if let Some(graph) = indexed {
+    Ok(if let Some(graph) = indexed {
         (graph.config.status, graph.discovery)
     } else {
         let mut indexer = Indexer {
@@ -326,16 +373,13 @@ fn discover(pipeline: &Pipeline, snapshot: i64, limit: u32) -> Result<Value> {
         let (report, _) = discovery::scan(
             &mut indexer,
             &files,
+            &files,
             &configured,
             config.status == SourceStatus::Missing,
+            |_, _| {},
         )?;
         (config.status, report)
-    };
-    Ok(json!({
-        "schema_version": 1, "snapshot": snapshot, "extractor": EXTRACTOR,
-        "config_status": config_status, "scan_truncated": report.truncated,
-        "sources": query::page(report.sources, limit),
-    }))
+    })
 }
 
 #[derive(Serialize)]
@@ -347,14 +391,23 @@ pub(crate) struct IndexReport {
     datasets: usize,
     pub extracted: usize,
     pub reused: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    manifest_changes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image_paths_checked: Option<usize>,
 }
 
 pub(crate) fn index(pipeline: &Pipeline, snapshot: i64, rebuild: bool) -> Result<IndexReport> {
-    let files = pipeline.snapshot_files(snapshot)?;
+    let root = pipeline.manifest_root(snapshot)?;
     let mut db = open(
         pipeline,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
     )?;
+    db.pragma_update(None, "synchronous", "FULL")?;
+    if root.is_some() {
+        db.pragma_update(None, "temp_store", "FILE")?;
+        db.pragma_update(None, "cache_size", -512)?;
+    }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS extraction (
@@ -372,6 +425,12 @@ pub(crate) fn index(pipeline: &Pipeline, snapshot: i64, rebuild: bool) -> Result
             PRIMARY KEY (snapshot, extractor)
          );",
     )?;
+    if let Some(root) = root {
+        let result = versioned::index(pipeline, snapshot, &root, rebuild, &tx)?;
+        tx.commit()?;
+        return Ok(result);
+    }
+    let files = pipeline.snapshot_files(snapshot)?;
     let mut indexer = Indexer {
         pipeline,
         db: Some(&tx),
@@ -397,6 +456,8 @@ pub(crate) fn index(pipeline: &Pipeline, snapshot: i64, rebuild: bool) -> Result
         datasets: graph.datasets.len(),
         extracted: indexer.extracted,
         reused: indexer.reused,
+        manifest_changes: None,
+        image_paths_checked: None,
     };
     tx.commit()?;
     Ok(result)
@@ -475,11 +536,14 @@ impl Indexer<'_> {
 
     fn build(&mut self, files: &Files) -> Result<Graph> {
         let (config, configured) = self.config(files)?;
-        let (discovery, inferred) = discovery::scan(
+        let mut inferred = Vec::new();
+        let (discovery, _) = discovery::scan(
             self,
+            files,
             files,
             &configured,
             config.status == SourceStatus::Missing,
+            |c, data| inferred.push((c, data)),
         )?;
         let mut graph = Graph {
             config,
@@ -507,12 +571,20 @@ impl Indexer<'_> {
         remaining_coco: &mut u64,
     ) -> Result<Dataset> {
         let version = files.get(&config.annotations);
+        let allowed = allow_coco(version, remaining_coco);
+        let (source, coco) = self.annotations(config, version, allowed)?;
+        self.project_coco(files, config, source, coco)
+    }
+
+    fn annotations(
+        &mut self,
+        config: &DatasetConfig,
+        version: Option<&Version>,
+        allowed: bool,
+    ) -> Result<(Source, coco::Coco)> {
         let mut source = Source::new(&config.annotations, version);
         let coco = match version {
-            Some(version) if version.size <= MAX_COCO && version.size <= *remaining_coco => {
-                *remaining_coco -= version.size;
-                self.extract_coco(version)?
-            }
+            Some(version) if allowed => self.extract_coco(version)?,
             Some(_) => {
                 source.status = SourceStatus::TooLarge;
                 coco::Coco::default()
@@ -529,7 +601,7 @@ impl Indexer<'_> {
         {
             source.status = SourceStatus::Invalid;
         }
-        self.project_coco(files, config, source, coco)
+        Ok((source, coco))
     }
 
     fn project_coco(
@@ -539,72 +611,131 @@ impl Indexer<'_> {
         source: Source,
         coco: coco::Coco,
     ) -> Result<Dataset> {
-        let mut declarations: BTreeMap<_, _> = config
-            .transformations
-            .iter()
-            .map(|claim| (claim.image_id, claim.kind))
-            .collect();
-        let mut images = BTreeMap::new();
-        for (id, entry) in coco.images.rows {
-            let path = if config.images == "." {
-                entry.path
-            } else {
-                format!("{}/{}", config.images, entry.path)
-            };
-            let version = files.get(&path);
-            let mut file = Source::new(&path, version);
-            let pixels = match version {
-                Some(version) if version.size <= MAX_IMAGE => {
-                    let pixels =
-                        self.extract(COCO_EXTRACTOR, "pixels", version, |pipeline, version| {
-                            Ok(coco::pixels(&pipeline.evidence_bytes(version)?))
-                        })?;
-                    if pixels.is_none() {
-                        file.status = SourceStatus::PixelsUnavailable;
-                    }
-                    pixels
-                }
-                Some(_) => {
-                    file.status = SourceStatus::TooLarge;
-                    None
-                }
-                None => None,
-            };
-            images.insert(
-                id,
-                Image {
-                    path,
-                    digest: entry.digest,
-                    file,
-                    pixels,
-                    declared: declarations.remove(&id),
-                },
-            );
+        let mut dataset = structure(config, source, coco);
+        for image in dataset.images.values_mut() {
+            let version = files.get(&image.path);
+            image.pixels = self.pixels(version)?;
+            image.file = image_source(&image.path, version, &image.pixels);
         }
-        let unresolved_annotations = coco
-            .annotations
-            .rows
-            .values()
-            .filter(|annotation| {
-                !images.contains_key(&annotation.image)
-                    || !coco.categories.rows.contains_key(&annotation.category)
-            })
-            .count();
-        Ok(Dataset {
-            annotations: source,
-            image_coverage: coco.images.coverage,
-            category_coverage: coco.categories.coverage,
-            annotation_coverage: coco.annotations.coverage,
-            unresolved_annotations,
-            unresolved_transformations: declarations.len(),
-            images,
-            categories: coco.categories.rows,
-            instances: coco.annotations.rows,
-        })
+        Ok(dataset)
+    }
+
+    fn pixels(&mut self, version: Option<&Version>) -> Result<Option<Pixels>> {
+        match version {
+            Some(v) if v.size <= MAX_IMAGE => {
+                self.extract(COCO_EXTRACTOR, "pixels", v, |pipeline, v| {
+                    Ok(coco::pixels(&pipeline.evidence_bytes(v)?))
+                })
+            }
+            _ => Ok(None),
+        }
     }
 }
 
-fn load(pipeline: &Pipeline, db: &Connection, snapshot: i64) -> Result<Graph> {
+fn allow_coco(version: Option<&Version>, remaining: &mut u64) -> bool {
+    if let Some(v) = version {
+        if v.size <= MAX_COCO && v.size <= *remaining {
+            *remaining -= v.size;
+            return true;
+        }
+    }
+    false
+}
+
+fn image_source(path: &str, version: Option<&Version>, pixels: &Option<Pixels>) -> Source {
+    let mut source = Source::new(path, version);
+    if let Some(v) = version {
+        if v.size > MAX_IMAGE {
+            source.status = SourceStatus::TooLarge;
+        } else if pixels.is_none() {
+            source.status = SourceStatus::PixelsUnavailable;
+        }
+    }
+    source
+}
+
+fn structure(config: &DatasetConfig, source: Source, coco: coco::Coco) -> Dataset {
+    let mut declarations: BTreeMap<_, _> = config
+        .transformations
+        .iter()
+        .map(|claim| (claim.image_id, claim.kind))
+        .collect();
+    let mut images = BTreeMap::new();
+    for (id, entry) in coco.images.rows {
+        let path = if config.images == "." {
+            entry.path
+        } else {
+            format!("{}/{}", config.images, entry.path)
+        };
+        let file = Source::new(&path, None);
+        images.insert(
+            id,
+            Image {
+                path,
+                digest: entry.digest,
+                file,
+                pixels: None,
+                declared: declarations.remove(&id),
+            },
+        );
+    }
+    let unresolved_annotations = coco
+        .annotations
+        .rows
+        .values()
+        .filter(|annotation| {
+            !images.contains_key(&annotation.image)
+                || !coco.categories.rows.contains_key(&annotation.category)
+        })
+        .count();
+    Dataset {
+        annotations: source,
+        image_coverage: coco.images.coverage,
+        category_coverage: coco.categories.coverage,
+        annotation_coverage: coco.annotations.coverage,
+        unresolved_annotations,
+        unresolved_transformations: declarations.len(),
+        images,
+        categories: coco.categories.rows,
+        instances: coco.annotations.rows,
+    }
+}
+
+fn has_legacy(db: &Connection, snapshot: i64) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM graphs WHERE snapshot=?1)",
+        [snapshot],
+        |r| r.get(0),
+    )?)
+}
+
+#[derive(Clone, Copy)]
+enum Scope<'a> {
+    All,
+    Dataset(&'a str),
+    Interop,
+}
+impl Scope<'_> {
+    fn includes(self, name: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Dataset(id) => id == name,
+            Self::Interop => false,
+        }
+    }
+}
+fn load(pipeline: &Pipeline, db: &Connection, snapshot: i64, scope: Scope<'_>) -> Result<Graph> {
+    if let Some(root) = pipeline.manifest_root(snapshot)? {
+        if let Some(graph) = versioned::load(pipeline, db, snapshot, &root, scope)? {
+            return Ok(graph);
+        }
+        if !has_legacy(db, snapshot)? {
+            return Err(format!(
+                "snapshot {snapshot} is not indexed; run onedp graph index {snapshot}"
+            )
+            .into());
+        }
+    }
     let files = pipeline.snapshot_files(snapshot)?;
     read_projection(db, snapshot, &files, true)?.ok_or_else(|| {
         format!("snapshot {snapshot} is not indexed; run onedp graph index {snapshot}").into()

@@ -41,6 +41,16 @@ fn fixture() -> (TempDir, PathBuf) {
     (scratch, root)
 }
 
+// These SQL corruption cases target the row-per-path format explicitly.
+fn init_v2(root: &Path) {
+    run(root, &["init"]);
+    let db = rusqlite::Connection::open(root.join(".onedp/history.sqlite3")).unwrap();
+    db.execute_batch("DROP TABLE manifest_roots; DROP TABLE manifest_pages;
+        CREATE TABLE files(snapshot INTEGER NOT NULL REFERENCES snapshots(id),
+            path TEXT NOT NULL, object INTEGER NOT NULL REFERENCES objects(id),size INTEGER NOT NULL,
+            executable INTEGER NOT NULL,PRIMARY KEY(snapshot,path)); PRAGMA user_version=2").unwrap();
+}
+
 fn lineage(root: &Path, args: &[&str]) -> Value {
     serde_json::from_str(&run(root, args)).unwrap()
 }
@@ -269,6 +279,26 @@ fn incompatible_repositories_keep_their_own_history() {
     );
 }
 
+fn corrupt_object(root: &Path, path: &str) {
+    use std::os::unix::fs::FileExt;
+    let db = rusqlite::Connection::open(root.join(".onedp/history.sqlite3")).unwrap();
+    let record = lineage(root, &["lineage", "1"]);
+    let digest = record["files"][path]["digest"].as_str().unwrap();
+    let (pack, offset): (String, u64) = db
+        .query_row(
+            "SELECT pack,offset FROM objects WHERE digest=?1",
+            [digest],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    File::options()
+        .write(true)
+        .open(root.join(".onedp/packs").join(pack))
+        .unwrap()
+        .write_all_at(b"x", offset)
+        .unwrap();
+}
+
 #[test]
 fn restore_never_publishes_partial_output_on_corrupt_bytes() {
     let (scratch, root) = fixture();
@@ -276,13 +306,7 @@ fn restore_never_publishes_partial_output_on_corrupt_bytes() {
     fs::write(root.join("data"), b"original").unwrap();
     run(&root, &["snapshot"]);
 
-    let db = rusqlite::Connection::open(root.join(".onedp/history.sqlite3")).unwrap();
-    db.execute(
-        "UPDATE objects SET content = ?1 WHERE id = (SELECT object FROM files WHERE path = 'data')",
-        [&b"corrupt!"[..]],
-    )
-    .unwrap();
-    drop(db);
+    corrupt_object(&root, "data");
 
     fail(&root, &["restore"], "failed verification");
     assert!(!scratch.path().join("pipeline-restore-1").exists());
@@ -1113,6 +1137,7 @@ fn interoperability_reports_unsupported_malformed_and_limited_artifacts() {
 #[test]
 fn interop_routing_preserves_coco_datasets_named_dbt_and_ol() {
     let (_scratch, root) = fixture();
+    init_v2(&root);
     run(&root, &["init", "--graph"]);
     fs::create_dir(root.join("images")).unwrap();
     graph_instances(&root, 1);
@@ -1252,7 +1277,7 @@ fn interop_provenance_only_changes_distinguish_equal_source_counts() {
 #[test]
 fn manifest_page_does_not_decode_rows_outside_its_bounds() {
     let (_scratch, root) = fixture();
-    run(&root, &["init"]);
+    init_v2(&root);
     run(&root, &["snapshot"]);
     for path in ["x", "y", "z"] {
         fs::write(root.join(path), path).unwrap();
@@ -1315,7 +1340,7 @@ fn blocked_output_allows_snapshot_and_resumes_the_original_result() {
 #[test]
 fn restore_path_recovers_only_the_pinned_object() {
     let (scratch, root) = fixture();
-    run(&root, &["init"]);
+    init_v2(&root);
     fs::create_dir(root.join("ledger")).unwrap();
     let path = "ledger/transactions.bin";
     let input = root.join(path);
@@ -1329,7 +1354,7 @@ fn restore_path_recovers_only_the_pinned_object() {
     run(&root, &["snapshot"]);
 
     let db = rusqlite::Connection::open(root.join(".onedp/history.sqlite3")).unwrap();
-    db.execute("UPDATE objects SET content=x'7878787878' WHERE id=(SELECT object FROM files WHERE snapshot=1 AND path='broken')", []).unwrap();
+    corrupt_object(&root, "broken");
     db.execute("UPDATE files SET size=-1 WHERE path='onedp.json'", [])
         .unwrap();
 
@@ -1454,4 +1479,351 @@ fn concurrent_single_file_restores_publish_one_winner() {
         if results[0] { "first" } else { "second" }
     );
     assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn interrupted_pack_publication_rolls_back_and_retries() {
+    use std::time::{Duration, Instant};
+    let (_scratch, root) = fixture();
+    run(&root, &["init"]);
+    run(&root, &["snapshot"]);
+    let state = root.join(".onedp");
+    let packs = state.join("packs");
+    let db = rusqlite::Connection::open(state.join("history.sqlite3")).unwrap();
+    let committed: String = db
+        .query_row("SELECT pack FROM objects LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    db.execute_batch("BEGIN; SELECT id FROM snapshots").unwrap();
+    fs::write(root.join("a"), b"unpublished").unwrap();
+    let mut writer = Command::new(env!("CARGO_BIN_EXE_onedp"))
+        .current_dir(&root)
+        .arg("snapshot")
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    let orphan = loop {
+        if let Ok(name) = fs::read_to_string(packs.join("publishing")) {
+            if name.len() == 64 && name != committed && packs.join(&name).is_file() {
+                break packs.join(name);
+            }
+        }
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    writer.kill().unwrap();
+    writer.wait().unwrap();
+    db.execute_batch("ROLLBACK").unwrap();
+    fs::write(root.join("a"), b"retry").unwrap();
+    assert_eq!(run(&root, &["snapshot"]).trim(), "2");
+    assert!(!orphan.exists());
+    assert!(packs.join(committed).is_file());
+    let prior = root.parent().unwrap().join("prior");
+    run(&root, &["restore", "1", "--to", prior.to_str().unwrap()]);
+    assert!(!prior.join("a").exists());
+}
+
+#[test]
+fn packs_share_duplicate_bytes_and_only_append_changed_objects() {
+    use sha2::{Digest, Sha256};
+    let (scratch, root) = fixture();
+    run(&root, &["init"]);
+    for i in 0..64 {
+        fs::write(root.join(i.to_string()), b"shared").unwrap();
+    }
+    run(&root, &["snapshot"]);
+    fs::write(root.join("0"), b"changed").unwrap();
+    run(&root, &["snapshot"]);
+    run(&root, &["snapshot"]);
+    let db = rusqlite::Connection::open(root.join(".onedp/history.sqlite3")).unwrap();
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM objects", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 4); // two file payloads, config, ignore rule
+    let mut stmt = db
+        .prepare("SELECT DISTINCT pack FROM objects ORDER BY pack")
+        .unwrap();
+    let packs: Vec<String> = stmt
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(packs.len(), 2);
+    for name in packs {
+        let bytes = fs::read(root.join(".onedp/packs").join(&name)).unwrap();
+        assert_eq!(hex::encode(Sha256::digest(bytes)), name);
+    }
+    let second = hex::encode(Sha256::digest(b"changed"));
+    assert_eq!(
+        fs::read(root.join(".onedp/packs").join(second)).unwrap(),
+        b"changed"
+    );
+    let moved = scratch.path().join("moved");
+    fs::rename(&root, &moved).unwrap();
+    let out = scratch.path().join("out");
+    run(&moved, &["restore", "2", "--to", out.to_str().unwrap()]);
+    assert_eq!(fs::read(out.join("0")).unwrap(), b"changed");
+    assert_eq!(fs::read(out.join("1")).unwrap(), b"shared");
+}
+
+#[test]
+fn legacy_blob_history_remains_writable_without_migration() {
+    use sha2::{Digest, Sha256};
+    let (scratch, root) = fixture();
+    let state = root.join(".onedp");
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let db = rusqlite::Connection::open(state.join("history.sqlite3")).unwrap();
+    db.execute_batch("PRAGMA user_version=1;
+        CREATE TABLE snapshots(id INTEGER PRIMARY KEY,parent INTEGER REFERENCES snapshots(id),created_at INTEGER NOT NULL,message TEXT NOT NULL,run TEXT);
+        CREATE TABLE objects(id INTEGER PRIMARY KEY,digest TEXT UNIQUE NOT NULL,content BLOB NOT NULL);
+        CREATE TABLE files(snapshot INTEGER NOT NULL REFERENCES snapshots(id),path TEXT NOT NULL,object INTEGER NOT NULL REFERENCES objects(id),size INTEGER NOT NULL,executable INTEGER NOT NULL,PRIMARY KEY(snapshot,path));
+        INSERT INTO snapshots VALUES(1,NULL,1,'legacy',NULL);").unwrap();
+    let original = b"name\nlegacy\n";
+    db.execute(
+        "INSERT INTO objects VALUES(1,?1,?2)",
+        rusqlite::params![hex::encode(Sha256::digest(original)), original],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO files VALUES(1,'data.csv',1,?1,0)",
+        [original.len()],
+    )
+    .unwrap();
+    run(&root, &["init"]);
+    fs::write(root.join("data.csv"), b"name\nnew\n").unwrap();
+    assert_eq!(run(&root, &["snapshot"]).trim(), "2");
+    run(&root, &["graph", "index", "1"]);
+    let out = scratch.path().join("legacy");
+    run(
+        &root,
+        &[
+            "restore",
+            "1",
+            "--path",
+            "data.csv",
+            "--to",
+            out.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(fs::read(out).unwrap(), original);
+    assert!(!state.join("packs").exists());
+    let saved: Vec<u8> = db.query_row("SELECT content FROM objects JOIN files ON files.object=objects.id WHERE snapshot=2 AND path='data.csv'",[],|r|r.get(0)).unwrap();
+    assert_eq!(saved, b"name\nnew\n");
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn merkle_roots_share_pages_and_skip_unchanged_corrupt_subtrees() {
+    use sha2::{Digest, Sha256};
+    let (scratch, root) = fixture();
+    run(&root, &["init"]);
+    for i in 0..384 {
+        fs::write(root.join(format!("p{i:04}")), b"same").unwrap();
+    }
+    run(&root, &["snapshot"]);
+    let db = rusqlite::Connection::open(root.join(".onedp/history.sqlite3")).unwrap();
+    let count = || {
+        db.query_row("SELECT count(*) FROM manifest_pages", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let initial = count();
+    run(&root, &["snapshot"]);
+    assert_eq!(initial, count());
+    let distinct: i64 = db
+        .query_row("SELECT count(DISTINCT hash) FROM manifest_roots", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(distinct, 1);
+    fs::write(root.join("p0000"), b"edit").unwrap();
+    run(&root, &["snapshot"]);
+    assert!((1..initial).contains(&(count() - initial)));
+    let before = lineage(&root, &["lineage", "1"]);
+    let after = lineage(&root, &["lineage", "3"]);
+    assert_ne!(before["files"]["p0000"], after["files"]["p0000"]);
+    assert_eq!(before["files"]["p0300"], after["files"]["p0300"]);
+    let expected = run(&root, &["diff", "1", "3"]);
+    assert_eq!(expected.lines().count(), 1);
+    assert!(expected.starts_with("M\t\"p0000\""));
+
+    let mut stmt = db.prepare("SELECT hash,body FROM manifest_pages").unwrap();
+    let mut corrupt = None;
+    for row in stmt
+        .query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })
+        .unwrap()
+    {
+        let (hash, body) = row.unwrap();
+        assert_eq!(
+            hash,
+            hex::encode(
+                Sha256::new()
+                    .chain_update(b"onedp-manifest-v1\0")
+                    .chain_update(&body)
+                    .finalize()
+            )
+        );
+        let page: Value = serde_json::from_slice(&body).unwrap();
+        if page["Files"]
+            .as_array()
+            .is_some_and(|entries| entries.iter().any(|v| v[0] == "p0300"))
+        {
+            corrupt = Some(hash);
+        }
+    }
+    db.execute(
+        "UPDATE manifest_pages SET body=x'00' WHERE hash=?1",
+        [corrupt.unwrap()],
+    )
+    .unwrap();
+    assert_eq!(run(&root, &["diff", "1", "3"]), expected);
+    let out = scratch.path().join("old");
+    run(
+        &root,
+        &[
+            "restore",
+            "1",
+            "--path",
+            "p0000",
+            "--to",
+            out.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(fs::read(out).unwrap(), b"same");
+    fail(
+        &root,
+        &["restore", "3"],
+        "manifest page failed verification",
+    );
+    assert!(!scratch.path().join("pipeline-restore-3").exists());
+    // Force new pages and payloads to be prepared before encountering the bad page.
+    fs::write(root.join("p0000"), b"another edit").unwrap();
+    let prior_count = count();
+    fail(&root, &["snapshot"], "manifest page failed verification");
+    assert_eq!(count(), prior_count);
+    assert_eq!(
+        db.query_row("SELECT max(snapshot) FROM manifest_roots", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+}
+
+#[test]
+fn sparse_graph_updates_publish_atomically_and_keep_old_evidence() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init"]);
+    fs::create_dir(root.join("images")).unwrap();
+    graph_config(&root, serde_json::json!([]));
+    graph_instances(&root, 1);
+    graph_image(&root, "flip.png", [10; 6]);
+    run(&root, &["snapshot"]);
+    let first = graph(&root, &["index", "1"]);
+    assert_eq!(first["image_paths_checked"], 6);
+    let explain = |id| graph(&root, &["explain", id, "demo:image:1"]);
+    let initial = explain("1");
+
+    run(&root, &["snapshot"]);
+    let noop = graph(&root, &["index", "2"]);
+    assert_eq!(noop["manifest_changes"], 0);
+    assert_eq!(noop["image_paths_checked"], 0);
+    assert_eq!(noop["extracted"], 0);
+
+    fs::write(root.join("notes.txt"), "first").unwrap();
+    run(&root, &["snapshot"]);
+    let unrelated = graph(&root, &["index", "3"]);
+    assert_eq!(unrelated["manifest_changes"], 1);
+    assert_eq!(unrelated["image_paths_checked"], 0);
+
+    let db = rusqlite::Connection::open(root.join(".onedp/graph.sqlite3")).unwrap();
+    let parts = || {
+        db.query_row("SELECT count(*) FROM graph_parts", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let before = parts();
+    graph_image(&root, "flip.png", [20; 6]);
+    run(&root, &["snapshot"]);
+    db.execute_batch(
+        "CREATE TRIGGER reject_pin BEFORE INSERT ON graph_pins
+        WHEN NEW.snapshot=4 BEGIN SELECT RAISE(ABORT,'pin rejected'); END",
+    )
+    .unwrap();
+    fail(&root, &["graph", "index", "4"], "pin rejected");
+    fail(&root, &["graph", "context", "4"], "not indexed");
+    assert_eq!(
+        db.query_row("SELECT snapshot FROM graph_cursor", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+    assert_eq!(parts(), before);
+    assert_eq!(initial, explain("1"));
+    db.execute_batch("DROP TRIGGER reject_pin").unwrap();
+    let edit = graph(&root, &["index", "4"]);
+    assert_eq!(edit["manifest_changes"], 1);
+    assert_eq!(edit["image_paths_checked"], 2);
+    assert_eq!(edit["extracted"], 1);
+    let edited = explain("4");
+    assert_ne!(initial["evidence"], edited["evidence"]);
+
+    fs::remove_file(root.join("images/flip.png")).unwrap();
+    run(&root, &["snapshot"]);
+    let deletion = graph(&root, &["index", "5"]);
+    assert_eq!(deletion["manifest_changes"], 1);
+    assert_eq!(deletion["image_paths_checked"], 2);
+    assert_eq!(deletion["extracted"], 0);
+    let missing = explain("5");
+    assert_eq!(missing["evidence"]["image_file"]["status"], "missing");
+    assert_eq!(initial, explain("1"));
+    assert_eq!(edited, explain("4"));
+    graph(&root, &["index", "5", "--rebuild"]);
+    assert_eq!(missing, explain("5"));
+}
+
+#[test]
+fn inferred_graph_rechecks_image_root_membership_and_repairs_damaged_parts() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--graph"]);
+    for dir in ["a", "b"] {
+        fs::create_dir(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join("photo.ppm"), b"P3\n1 1\n255\n1 2 3\n").unwrap();
+    }
+    fs::write(
+        root.join("instances.json"),
+        r#"{"images":[{"id":1,"file_name":"photo.ppm"}],"categories":[],"annotations":[]}"#,
+    )
+    .unwrap();
+    let mapping = |id| graph(&root, &["discover", id])["sources"]["items"][0].clone();
+    run(&root, &["snapshot"]);
+    assert_eq!(mapping("1")["status"], "ambiguous_image_root");
+    fs::remove_file(root.join("a/photo.ppm")).unwrap();
+    run(&root, &["snapshot"]);
+    assert_eq!(mapping("2")["images"], "b");
+    let context = graph(&root, &["context", "2"]);
+    assert_eq!(context["datasets"]["items"].as_array().unwrap().len(), 1);
+    fs::rename(root.join("b/photo.ppm"), root.join("b/other.ppm")).unwrap();
+    run(&root, &["snapshot"]);
+    assert_eq!(mapping("3")["status"], "unresolved_image_root");
+    assert_eq!(mapping("1")["status"], "ambiguous_image_root");
+    assert_eq!(context, graph(&root, &["context", "2"]));
+
+    let side = rusqlite::Connection::open(root.join(".onedp/graph.sqlite3")).unwrap();
+    side.execute(
+        "UPDATE graph_parts SET payload=x'00' WHERE hash=(
+            SELECT descriptor FROM graph_versions JOIN graph_pins USING(root) WHERE snapshot=2)",
+        [],
+    )
+    .unwrap();
+    fail(&root, &["graph", "context", "2"], "failed verification");
+    graph(&root, &["index", "2", "--rebuild"]);
+    assert_eq!(context, graph(&root, &["context", "2"]));
 }

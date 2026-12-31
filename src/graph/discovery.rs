@@ -5,9 +5,9 @@ use super::{
 };
 use crate::{pipeline::Files, tree, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-const MAX_CANDIDATES: usize = 128;
+pub(super) const MAX_CANDIDATES: usize = 128;
 const IMAGE_SAMPLE: usize = 16;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -64,11 +64,13 @@ impl Report {
 pub(super) fn scan(
     indexer: &mut Indexer<'_>,
     files: &Files,
+    paths: &dyn super::Paths,
     configured: &[DatasetConfig],
     infer_coco: bool,
-) -> Result<(Report, Vec<(DatasetConfig, coco::Coco)>)> {
+    mut inferred: impl FnMut(DatasetConfig, coco::Coco),
+) -> Result<(Report, BTreeSet<String>)> {
     let mut report = Report::default();
-    let mut inferred = Vec::new();
+    let mut samples = BTreeSet::new();
     let mut remaining_coco = MAX_COCO_PER_SNAPSHOT;
     for (path, version) in files {
         if path == super::CONFIG || path == tree::CONFIG || !valid_evidence_path(path) {
@@ -118,9 +120,10 @@ pub(super) fn scan(
                 .all(|coverage| *coverage != Coverage::Missing)
                 {
                     let dataset = format!("coco-{}", &coco::digest(path.as_bytes())[..56]);
-                    let (status, images, matched_images, sampled_images) = image_root(files, &coco);
+                    let (status, images, matched_images, sampled_images) =
+                        image_root(paths, &coco, &mut samples)?;
                     if let Some(images) = images.clone() {
-                        inferred.push((
+                        inferred(
                             DatasetConfig {
                                 id: dataset.clone(),
                                 annotations: path.clone(),
@@ -128,7 +131,7 @@ pub(super) fn scan(
                                 transformations: Vec::new(),
                             },
                             coco,
-                        ));
+                        );
                     }
                     Evidence::Coco {
                         dataset,
@@ -152,7 +155,7 @@ pub(super) fn scan(
             evidence,
         });
     }
-    Ok((report, inferred))
+    Ok((report, samples))
 }
 
 fn probe_schema(
@@ -167,7 +170,11 @@ fn probe_schema(
     Ok(Evidence::Schema { schema })
 }
 
-fn image_root(files: &Files, coco: &coco::Coco) -> (Mapping, Option<String>, usize, usize) {
+fn image_root(
+    paths: &dyn super::Paths,
+    coco: &coco::Coco,
+    dependencies: &mut BTreeSet<String>,
+) -> Result<(Mapping, Option<String>, usize, usize)> {
     let sample: BTreeSet<_> = coco
         .images
         .rows
@@ -175,32 +182,59 @@ fn image_root(files: &Files, coco: &coco::Coco) -> (Mapping, Option<String>, usi
         .map(|image| image.path.as_str())
         .take(IMAGE_SAMPLE)
         .collect();
-    let mut scores = BTreeMap::<&str, usize>::new();
-    for name in &sample {
-        for path in files.keys() {
-            if path == name {
-                *scores.entry(".").or_default() += 1;
+    let mut best = None;
+    let mut score = 0;
+    let mut tied = false;
+    for &name in &sample {
+        dependencies.insert(name.to_owned());
+        paths.matching(name, &mut |path| {
+            let root = if path == name {
+                "."
             } else if let Some(root) = path
                 .strip_suffix(name)
-                .and_then(|root| root.strip_suffix('/'))
-                .filter(|root| valid_evidence_path(root))
+                .and_then(|p| p.strip_suffix('/'))
+                .filter(|p| valid_evidence_path(p))
             {
-                *scores.entry(root).or_default() += 1;
+                root
+            } else {
+                return Ok(());
+            };
+            let mut matches = 1;
+            for &other in &sample {
+                if other == name {
+                    continue;
+                }
+                let full = if root == "." {
+                    other.to_owned()
+                } else {
+                    format!("{root}/{other}")
+                };
+                if paths.contains(&full)? {
+                    // Count a root only at its first matching sample.
+                    if other < name {
+                        return Ok(());
+                    }
+                    matches += 1;
+                }
             }
-        }
+            if matches > score {
+                score = matches;
+                best = Some(root.to_owned());
+                tied = false;
+            } else if matches == score {
+                tied = true;
+            }
+            Ok(())
+        })?;
     }
-    let Some(score) = scores.values().copied().max() else {
-        return (Mapping::UnresolvedImageRoot, None, 0, sample.len());
-    };
-    let mut best = scores.into_iter().filter(|(_, matched)| *matched == score);
-    let (root, _) = best.next().expect("maximum exists");
-    if best.next().is_some() {
-        return (Mapping::AmbiguousImageRoot, None, score, sample.len());
-    }
-    let status = if score == sample.len() {
+    let state = if score == 0 {
+        Mapping::UnresolvedImageRoot
+    } else if tied {
+        Mapping::AmbiguousImageRoot
+    } else if score == sample.len() {
         Mapping::Inferred
     } else {
         Mapping::InferredPartial
     };
-    (status, Some(root.to_owned()), score, sample.len())
+    Ok((state, if tied { None } else { best }, score, sample.len()))
 }

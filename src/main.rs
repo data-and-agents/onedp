@@ -3,6 +3,8 @@ use pipeline::{Pipeline, Version};
 use std::{env, path::PathBuf, process::ExitCode};
 
 mod graph;
+mod manifest;
+mod pack;
 mod pipeline;
 mod tree;
 

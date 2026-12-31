@@ -1,7 +1,7 @@
-use crate::{graph, tree, Result};
+use crate::{graph, manifest, pack, tree, Result};
 use rusqlite::{
-    blob::{Blob, ZeroBlob},
-    params, Connection, DatabaseName, OpenFlags, OptionalExtension, TransactionBehavior,
+    blob::ZeroBlob, params, Connection, DatabaseName, OpenFlags, OptionalExtension,
+    TransactionBehavior,
 };
 use rustix::fs::{renameat_with, RenameFlags};
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,7 @@ use std::{
 };
 
 const FORMAT: i64 = 1;
+const PACK_FORMAT: i64 = 2;
 const DB_FILE: &str = "history.sqlite3";
 const MAX_FILE: u64 = 256 << 20;
 const MAX_TREE: u64 = 1 << 30;
@@ -33,27 +34,16 @@ const SCHEMA: &str = "
         message TEXT NOT NULL,
         run TEXT
     );
-    CREATE TABLE objects (
-        id INTEGER PRIMARY KEY,
-        digest TEXT UNIQUE NOT NULL,
-        content BLOB NOT NULL
-    );
-    CREATE TABLE files (
-        snapshot INTEGER NOT NULL REFERENCES snapshots(id),
-        path TEXT NOT NULL,
-        object INTEGER NOT NULL REFERENCES objects(id),
-        size INTEGER NOT NULL,
-        executable INTEGER NOT NULL,
-        PRIMARY KEY (snapshot, path)
-    );
 ";
 
 pub(crate) struct Pipeline {
     root: PathBuf,
     db: Connection,
+    packs: Option<PathBuf>,
+    merkle: bool,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Version {
     pub digest: String,
     pub size: u64,
@@ -71,11 +61,12 @@ impl Version {
 }
 
 pub(crate) type Files = BTreeMap<String, Version>;
+type Entries<'a> = Box<dyn Iterator<Item = Result<(String, Version)>> + 'a>;
 const MANIFEST: &str = "SELECT f.path,o.digest,f.size,f.executable
     FROM files f LEFT JOIN objects o ON f.object=o.id
     WHERE f.snapshot=?1 AND f.path>coalesce(?2, -1) ORDER BY f.path LIMIT ?3";
 
-fn entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Version)> {
+pub(crate) fn entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Version)> {
     Ok((
         row.get(0)?,
         Version {
@@ -186,10 +177,23 @@ impl Pipeline {
                 })? {
                     return Err("existing catalog has no onedp format version".into());
                 }
+                let packs = state.join("packs");
+                if let Err(error) = DirBuilder::new().mode(0o700).create(&packs) {
+                    if error.kind() != io::ErrorKind::AlreadyExists {
+                        return Err(error.into());
+                    }
+                    tree::directory(&packs)?;
+                    if fs::read_dir(&packs)?.next().is_some() {
+                        return Err("existing pack directory is not empty".into());
+                    }
+                }
+                File::from(tree::directory(&state)?).sync_all()?;
+                tx.execute_batch(pack::SCHEMA)?;
                 tx.execute_batch(SCHEMA)?;
-                tx.pragma_update(None, "user_version", FORMAT)?;
+                tx.execute_batch(manifest::SCHEMA)?;
+                tx.pragma_update(None, "user_version", manifest::FORMAT)?;
             }
-            FORMAT => {}
+            FORMAT | PACK_FORMAT | manifest::FORMAT => {}
             version => return Err(format!("unsupported onedp catalog version {version}").into()),
         }
 
@@ -249,12 +253,22 @@ impl Pipeline {
                 return Err("pipeline catalog exceeds 4 GiB".into());
             }
         }
-        if !create && format(&db)? != FORMAT {
+        let version = format(&db)?;
+        if version == manifest::FORMAT {
+            // Negative SQLite cache sizes are targets in KiB, per database.
+            db.pragma_update(None, "cache_size", -512)?;
+            if !read_only {
+                db.pragma_update(None, "temp_store", "FILE")?;
+            }
+        }
+        if !create && !matches!(version, FORMAT | PACK_FORMAT | manifest::FORMAT) {
             return Err(format!("incomplete or unsupported pipeline at {}", root.display()).into());
         }
 
         Ok(Self {
             root: root.to_owned(),
+            merkle: version == manifest::FORMAT,
+            packs: (version >= PACK_FORMAT).then(|| state.join("packs")),
             db,
         })
     }
@@ -289,7 +303,77 @@ impl Pipeline {
     }
 
     pub(crate) fn snapshot_files(&self, snapshot: i64) -> Result<Files> {
-        files(&self.db, snapshot)
+        check_snapshot(&self.db, snapshot)?;
+        self.entries(Some(snapshot), None, None, MANIFEST_BATCH)?
+            .collect()
+    }
+
+    fn entries<'a>(
+        &'a self,
+        id: Option<i64>,
+        after: Option<&'a str>,
+        limit: Option<u32>,
+        batch: u32,
+    ) -> Result<Entries<'a>> {
+        let Some(id) = id.filter(|_| limit != Some(0)) else {
+            return Ok(Box::new(std::iter::empty()));
+        };
+        if self.merkle {
+            let cursor = manifest::Cursor::after(&self.db, id, after)?;
+            return Ok(Box::new(
+                cursor.take(limit.map_or(usize::MAX, |n| n as usize)),
+            ));
+        }
+        Ok(Box::new(manifest_entries(
+            &self.db,
+            MANIFEST,
+            Some(id),
+            after,
+            limit,
+            batch,
+        )))
+    }
+
+    pub(crate) fn manifest_root(&self, id: i64) -> Result<Option<String>> {
+        if self.merkle {
+            check_snapshot(&self.db, id)?;
+            Ok(Some(manifest::root(&self.db, id)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(crate) fn matches_manifest(&self, id: i64, hash: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM manifest_roots WHERE snapshot=?1 AND hash=?2)",
+            params![id, hash],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub(crate) fn manifest_lookup<'a>(&'a self, root: &'a str) -> manifest::Lookup<'a> {
+        manifest::Lookup::new(&self.db, root)
+    }
+
+    pub(crate) fn visit_manifest(
+        &self,
+        id: i64,
+        mut visit: impl FnMut(&str, &Version) -> Result<()>,
+    ) -> Result<()> {
+        for entry in self.entries(Some(id), None, None, MANIFEST_BATCH)? {
+            let (path, version) = entry?;
+            visit(&path, &version)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn visit_manifest_changes(
+        &self,
+        old: i64,
+        new: i64,
+        visit: impl FnMut(&str, Option<&Version>, Option<&Version>) -> Result<()>,
+    ) -> Result<u64> {
+        manifest::diff(&self.db, old, new, "", None, visit)
     }
 
     pub(crate) fn snapshot_parent(&self, snapshot: i64) -> Result<Option<i64>> {
@@ -300,28 +384,19 @@ impl Pipeline {
         )?)
     }
 
-    pub(crate) fn evidence_blob(&self, version: &Version) -> Result<Blob<'_>> {
-        let object: i64 = self.db.query_row(
-            "SELECT id FROM objects WHERE digest = ?1",
-            [&version.digest],
-            |row| row.get(0),
-        )?;
-        let blob = self
-            .db
-            .blob_open(DatabaseName::Main, "objects", "content", object, true)?;
-        if blob.size() as u64 != version.size {
-            return Err("stored graph source size does not match the snapshot".into());
-        }
-        Ok(blob)
+    pub(crate) fn evidence_blob(&self, version: &Version) -> Result<pack::Payload<'_>> {
+        pack::Payload::open(
+            &self.db,
+            self.packs.as_deref(),
+            &version.digest,
+            version.size,
+        )
     }
 
     pub(crate) fn evidence_bytes(&self, version: &Version) -> Result<Vec<u8>> {
-        let mut blob = self.evidence_blob(version)?;
         let mut bytes = Vec::new();
-        let (digest, size) = digest_copy(&mut blob, &mut bytes, version.size)?;
-        if digest != version.digest || size != version.size {
-            return Err("stored graph source failed verification".into());
-        }
+        self.evidence_blob(version)?
+            .copy_verified(&version.digest, &mut bytes)?;
         Ok(bytes)
     }
 
@@ -366,7 +441,7 @@ impl Pipeline {
     }
 
     pub(crate) fn snapshot(&mut self, message: &str) -> Result<i64> {
-        let (id, ()) = self.capture(message, None, |_, _| Ok(()))?;
+        let (id, ()) = self.capture(message, None, |_, _, _| Ok(()))?;
         self.maintain_graph(id);
         Ok(id)
     }
@@ -375,7 +450,7 @@ impl Pipeline {
         &mut self,
         message: &str,
         run: Option<&RunEvidence>,
-        validate: impl FnOnce(&Connection, i64) -> Result<T>,
+        validate: impl FnOnce(&Connection, i64, Option<&Path>) -> Result<T>,
     ) -> Result<(i64, T)> {
         if message.len() > MAX_MESSAGE {
             return Err("snapshot message exceeds 4096 bytes".into());
@@ -402,21 +477,48 @@ impl Pipeline {
         )?;
         let id = tx.last_insert_rowid();
 
+        let mut writer = self
+            .packs
+            .as_deref()
+            .map(|dir| pack::Writer::begin(dir, &tx))
+            .transpose()?;
         let mut stage = tempfile::tempfile_in(self.root.join(tree::STATE))?;
         let mut budget = TreeBudget::default();
+        if self.merkle {
+            tx.execute_batch(manifest::STAGING)?;
+            tx.execute_batch("PRAGMA temp.cache_size=-128")?;
+        }
         tree::visit(&self.root, |path, mut file, executable| {
             stage.set_len(0)?;
             stage.rewind()?;
             let version = budget.observe(path, &mut file, &mut stage, executable)?;
-            let object = store(&tx, &mut stage, &version)?;
-            tx.execute(
-                "INSERT INTO files (snapshot, path, object, size, executable)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![id, path, object, version.size, version.executable],
-            )?;
+            let object = store(&tx, &mut stage, &version, writer.as_mut())?;
+            if self.merkle {
+                tx.prepare_cached("INSERT INTO observed VALUES(?1,?2,?3,?4)")?
+                    .execute(params![path, object, version.size, version.executable])?;
+            } else {
+                tx.prepare_cached(
+                    "INSERT INTO files(snapshot,path,object,size,executable)
+                     VALUES(?1,?2,?3,?4,?5)",
+                )?
+                .execute(params![
+                    id,
+                    path,
+                    object,
+                    version.size,
+                    version.executable
+                ])?;
+            }
             Ok(())
         })?;
-        let validated = validate(&tx, id)?;
+        if self.merkle {
+            manifest::publish(&tx, id)?;
+            tx.execute_batch("DROP TABLE temp.observed")?;
+        }
+        if let Some(writer) = &writer {
+            writer.publish(&tx)?;
+        }
+        let validated = validate(&tx, id, self.packs.as_deref())?;
         tx.commit()?;
         Ok((id, validated))
     }
@@ -443,7 +545,7 @@ impl Pipeline {
             command: config.command,
             exit_code: 0,
         };
-        let (after, ()) = self.capture("After ETL", Some(&evidence), |_, _| Ok(()))?;
+        let (after, ()) = self.capture("After ETL", Some(&evidence), |_, _, _| Ok(()))?;
         self.maintain_graph(after);
         Ok(after)
     }
@@ -467,19 +569,31 @@ impl Pipeline {
             return Ok(0);
         }
         let batch_size = limit.unwrap_or(MANIFEST_BATCH).min(MANIFEST_BATCH);
-        let mut left = manifest_entries(&self.db, MANIFEST, from, Some(after), None, batch_size);
+        if self.merkle {
+            if let (Some(a), Some(b)) = (from, to) {
+                return manifest::diff(&self.db, a, b, after, limit, |p, old, new| {
+                    emit(p, old, new);
+                    Ok(())
+                });
+            }
+        }
+        let mut left = self.entries(from, Some(after), None, batch_size)?;
         let scratch;
-        let (db, sql) = if to.is_some() {
-            (&self.db, MANIFEST)
+        let mut right: Entries<'_> = if to.is_some() {
+            self.entries(to, Some(after), None, batch_size)?
         } else {
             scratch = working_files(&self.root)?;
-            (
+            let sql = "SELECT path,digest,size,executable FROM working
+                       WHERE path>?2 ORDER BY path LIMIT ?3";
+            Box::new(manifest_entries(
                 &scratch,
-                "SELECT path,digest,size,executable FROM working WHERE path>?2 ORDER BY path LIMIT ?3",
-            )
+                sql,
+                None,
+                Some(after),
+                None,
+                batch_size,
+            ))
         };
-        // A diff may scan unchanged rows before reaching its output limit.
-        let mut right = manifest_entries(db, sql, to, Some(after), None, batch_size);
         let mut old = left.next().transpose()?;
         let mut new = right.next().transpose()?;
         let mut count = 0;
@@ -557,15 +671,9 @@ impl Pipeline {
         write!(out, "{{\"schema_version\":{FORMAT},\"snapshot\":")?;
         serde_json::to_writer_pretty(&mut out, &record)?;
         write!(out, ",\"files\":{{")?;
-        for (i, item) in manifest_entries(
-            &self.db,
-            MANIFEST,
-            Some(id),
-            Some(after),
-            limit,
-            MANIFEST_BATCH,
-        )
-        .enumerate()
+        for (i, item) in self
+            .entries(Some(id), Some(after), limit, MANIFEST_BATCH)?
+            .enumerate()
         {
             let (path, version) = item?;
             if i > 0 {
@@ -608,15 +716,7 @@ impl Pipeline {
             if !tree::valid_path(path) {
                 return Err(format!("invalid snapshot path {path:?}").into());
             }
-            let (_, version) = self
-                .db
-                .query_row(
-                    "SELECT f.path,o.digest,f.size,f.executable FROM files f
-                 LEFT JOIN objects o ON f.object=o.id WHERE f.snapshot=?1 AND f.path=?2",
-                    params![id, path],
-                    entry,
-                )
-                .optional()?
+            let version = lookup(&self.db, self.merkle, id, path)?
                 .ok_or_else(|| format!("path {path:?} not found in snapshot {id}"))?;
             let stage = tempfile::Builder::new()
                 .prefix(".onedp-restore-")
@@ -638,7 +738,7 @@ impl Pipeline {
         let stage = tempfile::Builder::new()
             .prefix(".onedp-restore-")
             .tempdir_in(&parent)?;
-        for item in manifest_entries(&self.db, MANIFEST, Some(id), None, None, MANIFEST_BATCH) {
+        for item in self.entries(Some(id), None, None, MANIFEST_BATCH)? {
             let (path, version) = item?;
             if !tree::valid_path(&path) {
                 return Err(format!("invalid snapshot path {path:?}").into());
@@ -669,34 +769,9 @@ impl Pipeline {
             .write(true)
             .mode(version.restore_mode())
             .open(output)?;
-        let object = self.db.query_row(
-            "SELECT id FROM objects WHERE digest = ?1",
-            [&version.digest],
-            |row| row.get(0),
-        )?;
-        let mut digest = Sha256::new();
-        let mut buffer = [0; 64 * 1024];
-        let mut offset = 0;
-        loop {
-            let count = {
-                let blob =
-                    self.db
-                        .blob_open(DatabaseName::Main, "objects", "content", object, true)?;
-                if blob.size() as u64 != version.size {
-                    return Err(format!("stored contents failed verification for {path:?}").into());
-                }
-                blob.read_at(&mut buffer, offset)?
-            };
-            digest.update(&buffer[..count]);
-            file.write_all(&buffer[..count])?;
-            offset += count;
-            if offset as u64 == version.size {
-                break;
-            }
-        }
-        if hex::encode(digest.finalize()) != version.digest {
-            return Err(format!("stored contents failed verification for {path:?}").into());
-        }
+        self.evidence_blob(version)?
+            .copy_verified(&version.digest, &mut file)
+            .map_err(|e| format!("restore {path:?}: {e}"))?;
         Ok(file)
     }
 
@@ -832,14 +907,16 @@ fn check_snapshot(db: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
-const FULL_MANIFEST: &str = "SELECT f.path,o.digest,f.size,f.executable FROM files f
-    LEFT JOIN objects o ON f.object=o.id WHERE f.snapshot=?1 ORDER BY f.path";
-
-fn files(db: &Connection, id: i64) -> Result<Files> {
-    check_snapshot(db, id)?;
-    let mut query = db.prepare(FULL_MANIFEST)?;
-    let rows = query.query_map([id], entry)?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+fn lookup(db: &Connection, merkle: bool, id: i64, path: &str) -> Result<Option<Version>> {
+    if merkle {
+        return manifest::lookup(db, id, path);
+    }
+    let sql = "SELECT f.path,o.digest,f.size,f.executable FROM files f
+               LEFT JOIN objects o ON f.object=o.id WHERE f.snapshot=?1 AND f.path=?2";
+    Ok(db
+        .query_row(sql, params![id, path], entry)
+        .optional()?
+        .map(|(_, v)| v))
 }
 
 fn working_files(root: &Path) -> Result<Connection> {
@@ -857,25 +934,15 @@ fn working_files(root: &Path) -> Result<Connection> {
     Ok(db)
 }
 
-fn read_config(db: &Connection, id: i64) -> Result<Config> {
-    let (object, size, digest): (i64, u64, String) = db
-        .query_row(
-            "SELECT files.object, files.size, objects.digest FROM files
-             JOIN objects ON files.object = objects.id WHERE files.snapshot = ?1 AND files.path = ?2",
-            params![id, tree::CONFIG],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?
-        .ok_or("onedp.json must be a regular file in the pipeline")?;
+fn read_config(db: &Connection, id: i64, packs: Option<&Path>) -> Result<Config> {
+    let Version { size, digest, .. } =
+        lookup(db, format(db)? == manifest::FORMAT, id, tree::CONFIG)?
+            .ok_or("onedp.json must be a regular file in the pipeline")?;
     if size > MAX_CONFIG {
         return Err("onedp.json exceeds 64 KiB".into());
     }
     let mut text = Vec::new();
-    let mut blob = db.blob_open(DatabaseName::Main, "objects", "content", object, true)?;
-    let (actual, count) = digest_copy(&mut blob, &mut text, size)?;
-    if actual != digest || count != size {
-        return Err("stored onedp.json failed verification".into());
-    }
+    pack::Payload::open(db, packs, &digest, size)?.copy_verified(&digest, &mut text)?;
     let config: Config =
         serde_json::from_slice(&text).map_err(|error| format!("onedp.json: {error}"))?;
     if config.command.first().is_none_or(String::is_empty)
@@ -886,7 +953,12 @@ fn read_config(db: &Connection, id: i64) -> Result<Config> {
     Ok(config)
 }
 
-fn store(db: &Connection, staged: &mut File, version: &Version) -> Result<i64> {
+fn store(
+    db: &Connection,
+    staged: &mut File,
+    version: &Version,
+    writer: Option<&mut pack::Writer>,
+) -> Result<i64> {
     if let Some(id) = db
         .query_row(
             "SELECT id FROM objects WHERE digest = ?1",
@@ -898,12 +970,15 @@ fn store(db: &Connection, staged: &mut File, version: &Version) -> Result<i64> {
         return Ok(id);
     }
 
+    staged.rewind()?;
+    if let Some(writer) = writer {
+        return writer.append(db, staged, &version.digest, version.size);
+    }
     db.execute(
         "INSERT INTO objects (digest, content) VALUES (?1, ?2)",
         params![version.digest, ZeroBlob(i32::try_from(version.size)?)],
     )?;
     let id = db.last_insert_rowid();
-    staged.rewind()?;
     let mut blob = db.blob_open(DatabaseName::Main, "objects", "content", id, false)?;
     io::copy(staged, &mut blob)?;
     Ok(id)
@@ -964,4 +1039,41 @@ fn digest_copy(
         output.write_all(bytes)?;
     }
     Ok((hex::encode(digest.finalize()), size))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_temporary_sort_rolls_back_and_retries() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let root = scratch.path().canonicalize()?;
+        Pipeline::init(&root, Some(false))?;
+        let mut pipeline = Pipeline::discover(&root)?;
+        let first = pipeline.snapshot("before")?;
+        let original = pipeline.snapshot_files(first)?;
+        for i in 0..160 {
+            let name = format!("{i:03}-{}", "x".repeat(100));
+            fs::write(scratch.path().join(name), i.to_string())?;
+        }
+        // Limit only the disposable database to force SQLITE_FULL during capture.
+        pipeline
+            .db
+            .pragma_update(Some(DatabaseName::Temp), "max_page_count", 3)?;
+        let error = pipeline.snapshot("full sort").unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(e,_)) if e.code == rusqlite::ErrorCode::DiskFull
+        ));
+        assert_eq!(pipeline.head()?, Some(first));
+        assert!(pipeline.snapshot_files(first)? == original);
+        pipeline
+            .db
+            .pragma_update(Some(DatabaseName::Temp), "max_page_count", 1024)?;
+        let next = pipeline.snapshot("retry")?;
+        assert_eq!(next, first + 1);
+        assert_eq!(pipeline.snapshot_files(next)?.len(), original.len() + 160);
+        Ok(())
+    }
 }

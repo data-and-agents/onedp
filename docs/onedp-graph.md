@@ -84,10 +84,25 @@ leaves the cause unknown.
 
 ## Rebuild the graph
 
-The immutable history in `.onedp/history.sqlite3` is the source of evidence.
+The snapshot catalog and its saved payloads supply the evidence.
 The graph uses a disposable `.onedp/graph.sqlite3`. It ties each projection to
 its snapshot file manifest and extractor version. Indexing reuses COCO parse
 and image decode results by file digest, extractor version, and artifact kind.
+For histories with shared manifests, the first index walks the saved paths
+once. A later index compares manifest roots and updates one disk-backed path
+index. Identical roots reuse the whole graph. Discovery, interoperability
+and each COCO dataset can reuse separate components. A changed annotations
+file rebuilds its dataset, including its image dependency index. A changed
+image revisits the datasets that reference its path. Historical reads look
+up image versions in the selected snapshot. A transaction publishes the
+new components and snapshot pin together.
+
+The index report includes `manifest_changes` (all visited file entries on a
+cold build, changed entries on an incremental build) and `image_paths_checked`
+(distinct paths checked per dataset). Reusing an indexed root reports zero
+for both. Changed source groups may still require a fresh discovery scan or
+interoperability projection within their extractor limits.
+
 Run `onedp graph index SNAPSHOT --rebuild` to refresh extraction directly from
 saved bytes. To reset the entire graph, move its database out of `.onedp`
 while commands are stopped. Index the snapshots you need again.
@@ -95,8 +110,9 @@ while commands are stopped. Index the snapshots you need again.
 The COCO extractor processes up to 32 MiB per instances file and 64 MiB of
 instances files per snapshot across datasets. It decodes image inputs up to
 32 MiB and 4096 pixels per side. It reports unavailable evidence when files
-exceed those limits or the decoder cannot read them. The graph loads projected
-snapshot facts for local queries. The CLI limits the returned JSON lists.
+exceed those limits or the decoder cannot read them. A dataset query loads the selected dataset and resolves its image paths.
+An unscoped query can load every projected dataset in the snapshot. The CLI
+limits returned JSON lists independently of this work.
 
 ## Install the Codex skill
 
