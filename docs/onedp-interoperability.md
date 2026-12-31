@@ -1,4 +1,12 @@
-# Import and export local lineage evidence
+# Integrations
+
+onedp reads saved artifacts from dbt and OpenLineage. Use these integrations
+to compare declared dependencies or reported runs across snapshots.
+
+SQLite stores onedp history locally. CSV, JSON, and Parquet are files that
+onedp can inspect. onedp has no live database connectors.
+
+## Supported inputs
 
 Place artifacts in an initialized pipeline and save a snapshot. The allowed
 filenames can appear under any path owned by the pipeline.
@@ -41,7 +49,7 @@ An OpenLineage event is **externally reported evidence**. The importer reads
 a JSON object, a JSON array, or one JSON object per line, according to the file
 extension. A job or dataset ID uses its kind and exact namespace and name.
 A run ID uses its job identity and reported UUID. The importer accepts the
-published `#/$defs/RunEvent` schema pointer and the legacy
+published `#/$defs/RunEvent` schema pointer and the older
 `#/definitions/RunEvent` spelling used by clients. It validates the supported
 fields, including the producer URI, run UUID, event time, lifecycle enum,
 and dataset keys. It preserves absent input, output, or lifecycle fields
@@ -52,8 +60,7 @@ An event ID hashes the normalized supported fields. The importer sorts and
 deduplicates input and output dataset keys and uses canonical UUIDs and
 schema pointers. Repeated normalized events share an ID and retain links to
 each containing artifact. Distinct reports about one run remain separate.
-No rules link a dbt resource, COCO image, local file, and OpenLineage dataset
-by a shared name.
+Shared names alone do not connect dbt resources, local files, and OpenLineage datasets.
 
 `changes` compares the observed entities and edges at both snapshots.
 A removed observation can reflect changed, missing, or partial source

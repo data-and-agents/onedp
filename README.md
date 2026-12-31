@@ -1,87 +1,98 @@
 # onedp
 
-`onedp` saves local pipeline files as numbered snapshots. Compare snapshots,
-restore a file or a full tree, and query dataset and lineage evidence from saved
-files. Each pipeline keeps its history in a local SQLite catalog and immutable content packs.
+Build data pipelines with agents. Version every meaningful change. Give future agents the context to understand, reproduce and improve them.
+
+- **CLI** saves local snapshots, runs a pipeline command, compares file and graph evidence, and restores saved bytes.
+- **`$onedp` agent skill** guides discovery, safe execution, validation, recovery, and handoff. [Set up the skill](#set-up-the-agent-skill).
+- **Reference pipeline** normalizes real crop biomass labels. [Run the GrassClover example](examples/grassclover/README.md).
 
 ## Install from source
 
-Install the stable Rust toolchain with `rustup`. The build also needs a C
-compiler for SQLite. On macOS, use the Xcode Command Line Tools. On Debian
-or Ubuntu, use `build-essential`. Cargo downloads missing dependencies during
-installation. The installed CLI runs offline. Run these commands from the
-source directory.
+Use stable Rust and a C compiler for bundled SQLite. On macOS, install the
+Xcode Command Line Tools. On Debian or Ubuntu, install `build-essential`.
+From the source checkout, run:
 
 ```sh
 cargo +stable install --locked --path .
 onedp --version
 ```
 
-If your shell cannot find `onedp`, add Cargo's binary directory to your
-`PATH`. The default is `$HOME/.cargo/bin`.
+Cargo fetches missing locked dependencies. Add `--offline` when the required
+crates are already cached. If your shell cannot find `onedp`, add Cargo's
+binary directory to `PATH`. It defaults to `$HOME/.cargo/bin`. The installed
+CLI runs locally and supports offline workflows.
 
-## Save, compare, and restore snapshots
+## Set up the agent skill
 
-From this source directory, copy the synthetic examples to a new pipeline.
-The three input files contain generated data and require no download.
-
-```sh
-demo="$(mktemp -d)"
-mkdir "$demo/pipeline"
-cp examples/inventory.csv examples/instances.json examples/sample.ppm "$demo/pipeline/"
-cd "$demo/pipeline"
-onedp init --graph
-first="$(onedp snapshot -m 'Initial inventory')"
-printf 'item,count\napples,3\n' > inventory.csv
-second="$(onedp snapshot -m 'Add one apple')"
-```
-
-`first` and `second` hold snapshot IDs 1 and 2. Compare the saved versions and
-recover both the full first snapshot and its inventory file.
+From the same checkout, install the packaged Codex skill. If you already have
+a skill at the destination, review it before replacing it.
 
 ```sh
-onedp diff "$first" "$second"
-onedp restore "$first" --to ../inventory-original
-onedp restore "$first" --path inventory.csv --to ../inventory-original.csv
-cat ../inventory-original.csv
+skill_dir="$HOME/.agents/skills/onedp"
+mkdir -p "$skill_dir"
+cp skills/onedp/SKILL.md "$skill_dir/SKILL.md"
 ```
 
-The diff lists `inventory.csv` as modified. The restored CSV contains
-`apples,2` and the pipeline CSV contains `apples,3`. Restore requires a new
-destination outside any initialized pipeline.
+Start a new session after installing the skill. In Codex, you can select it with `$onedp`.
+You can also ask in plain language.
+
+> Help me run the onedp GrassClover biomass example. Tell me what it needs before we start. Show what changed, check that every row was kept, and show me how to recover the original data.
+
+After the first download, the example can run offline with verified cached inputs.
+
+## Read the evidence and recover data
+
+Run the CLI from the pipeline directory or a subdirectory. The nearest
+initialized pipeline owns the command. `onedp init --graph` enables
+automatic indexing. In a dedicated pipeline, set `onedp.json` to a JSON object
+with a `command` array, such as `{"command":["python3","transform.py"]}`.
+`onedp run` reads that argument vector from the saved before tree and runs it
+in the pipeline root with your permissions. It prints `Snapshot N` after a
+successful run and capture. `onedp snapshot -m "message"` instead saves the
+working tree directly and prints the numeric ID.
+
+In a fresh example pipeline, the first successful run saves snapshots 1 and 2.
+Use the IDs from your own history in any other pipeline.
 
 ```sh
-onedp graph discover "$second"
-onedp graph context "$second"
+onedp log
+onedp lineage 2
+onedp diff 1 2
+onedp graph discover 2
+onedp restore 1 --path biomass.csv --to ../biomass-before.csv
 ```
 
-Discovery reports an inferred COCO image root and a CSV schema sample. Context
-reports the saved image, category, and annotation for the second snapshot.
-See the [COCO graph guide and optional Codex skill](docs/onedp-graph.md) and the
-[dbt and OpenLineage guide](docs/onedp-interoperability.md).
+- `lineage` reports saved path digests, the parent ID, and recorded run evidence when available. `diff` reports added, deleted, or modified files, with digests and sizes. Use `status` for live changes since the latest snapshot.
+- `restore` requires a fresh path outside any initialized pipeline. The parent directory must exist. Omit `--path` and supply a fresh directory to recover the full tree. Restore verifies bytes and preserves the owner executable bit.
+- Discovery samples CSV and JSON schemas and reads Parquet schema metadata. Indexed queries report dataset coverage, relationships, and source evidence. Check coverage and truncation before drawing conclusions. See [dataset evidence](docs/onedp-graph.md) and [integrations](docs/onedp-interoperability.md).
 
-## Local limits
+## Troubleshoot a run
 
-- Run commands from the pipeline directory or a subdirectory. The nearest
-  initialized parent supplies the history. If a directory belongs to a
-  repository with an incompatible storage format, start a pipeline elsewhere.
-- Snapshots save regular files, including files matched by Git ignore rules.
-  They skip symlinks, Git metadata, onedp state, and nested pipelines. Keep
-  secrets outside the pipeline directory.
-- Save a stable tree. Capture cannot freeze changes from editors or other
-  processes. Stop writers before backing up the pipeline, including its entire
-  `.onedp` directory.
-- A file can be up to 256 MiB, a tree up to 1 GiB, and a history database up to
-  4 GiB. Restore preserves file bytes and the owner executable bit. See the
-  [local storage and lineage guide](docs/onedp-local.md).
-- Only run `onedp run` with a trusted `onedp.json`. The command executes with
-  your permissions. Recorded lineage describes the before and after trees and
-  the command. It does not trace individual reads or writes.
-- Graph results describe evidence in saved files and can be partial. Check
-  coverage and truncation before interpreting changes. An OpenLineage report
-  from a file does not establish that onedp executed the job.
+- **Unknown pipeline or unexpected history.** Check your working directory and the nearest `.onedp`. Use a dedicated directory for each pipeline.
+- **Invalid command or failed process.** Inspect `onedp.json`, `onedp log`, and `onedp status`. Invalid config can prevent capture. A process failure leaves the saved before snapshot and can leave changed working files. Recover into a fresh path before retrying a mutating stage. If the process exits successfully but the after capture fails, inspect the live outputs and capture error before running it again.
+- **Graph warning after a save.** Keep the saved ID, fix the indexing error, and run `onedp graph index SNAPSHOT`. Discovery can also inspect a saved snapshot without an index. Pinned graph queries such as `context` and `changes` require an index.
+- **Unexpected output or missing rows.** Pin the before and after IDs. Restore both versions to fresh paths and compare keys, row counts, and values. Use the file diff and graph to locate evidence. Use the transform logic and explicit checks to explain data-level changes.
 
-onedp uses the [Apache License, Version 2.0](LICENSE). See the [project notice](NOTICE).
+## Local storage and limits
 
-See [contribution requirements](CONTRIBUTING.md), [security reporting](SECURITY.md),
-and [source provenance and licensing](PROVENANCE.md).
+Keep secrets, logs, virtual environments, and unrelated data outside the
+pipeline directory. Capture includes regular files matched by Git ignore
+rules. It skips symlinks, Git metadata, onedp state, and nested pipelines.
+Use trusted code and keep credentials out of command arguments and saved files.
+
+New pipelines keep a local SQLite catalog and immutable content packs.
+Identical file bytes share one stored payload within the pipeline. Changed
+files use whole new payloads, so repeated rewrites of large files can grow
+history even with one working copy. Graph indexes add storage. Stop writers
+and back up the whole `.onedp` directory. Capture scans the tree and cannot
+freeze changes. Limits include 256 MiB per file, 1 GiB per tree, and 4 GiB
+per catalog, plus a maximum of 64 directory levels. See [local storage and execution](docs/onedp-local.md).
+
+Run lineage records the command, exit success, and observed before and after
+trees. It leaves per-file access, external inputs, and causality unresolved.
+A graph result reflects the available saved evidence. If a source was missing
+or only partly read, check the saved files before drawing conclusions.
+
+onedp uses [Apache-2.0](LICENSE). See the [project notice](NOTICE),
+[contribution requirements](CONTRIBUTING.md), [security reporting](SECURITY.md),
+and [source provenance](PROVENANCE.md).

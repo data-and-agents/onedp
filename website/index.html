@@ -1,0 +1,335 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>onedp · Build data pipelines with agents</title>
+  <link rel="icon" type="image/png" sizes="32x32" href="onedp-favicon.png">
+  <link rel="stylesheet" href="site.css">
+  <script src="site.js" defer></script>
+  <script src="flow.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap"><a class="brand" href="index.html"><img class="mark" src="onedp-robot.png" alt="" width="40" height="40">onedp</a><nav class="nav" aria-label="Main"><a href="index.html" aria-current="page">Overview</a><a href="introduction.html">Introduction</a><a href="guide.html">Get started</a><a href="reference.html">CLI reference</a><a href="integrations.html">Integrations</a><a href="release.html">Release</a><a href="contribute.html">Contribute</a></nav><span class="version">0.1.0 · DRAFT PREVIEW</span></div></header>
+<main id="main">
+<section class="wrap agent-hero">
+  <h1>Version your data pipelines. Give agents the evidence to explain what changed.</h1>
+  <div class="hero-intro">
+    <p>The local onedp CLI snapshots code and data before and after each run and indexes metadata in a versioned knowledge graph.</p>
+    <div class="actions"><a class="cta" href="guide.html#install">Install the CLI</a><a href="guide.html#skill">Set up the onedp skill</a><a href="introduction.html">See how onedp works</a></div>
+  </div>
+</section>
+
+<section class="wrap chat-section" id="flow" aria-labelledby="chat-title">
+  <div class="chat-shell">
+    <header class="chat-header">
+      <div><h2 id="chat-title">Ask about the field pipeline</h2><p>Simulated chat · Recorded onedp evidence</p></div>
+      <button type="button" id="chat-reset" hidden>Reset chat</button>
+    </header>
+    <div class="chat-transcript" hidden></div>
+    <nav class="chat-followups" id="prompts" aria-label="Suggested questions">
+      <button type="button" data-follow="plots" >What’s in the saved field data?</button><button type="button" data-follow="cleaning" hidden>Did any field plots disappear during processing?</button><button type="button" data-follow="model" hidden>Which model predicted the harvest more accurately?</button><button type="button" data-follow="number" hidden>How was the harvest prediction error calculated?</button>
+    </nav>
+    <span id="chat-status" class="sr-only" role="status"></span>
+    <template id="turn-plots">
+    <article class="chat-turn" aria-labelledby="question-plots">
+      <div class="chat-question" tabindex="-1">
+        <h3 id="question-plots">What’s in the saved field data?</h3>
+        <button type="button" class="chat-copy" aria-label="Copy question" hidden>Copy</button>
+        <span class="sr-only" data-copy-status role="status"></span>
+      </div>
+      <div class="chat-agent">
+        <img src="onedp-robot.png" alt="" width="34" height="34">
+        <div class="chat-reply">
+          <div class="chat-trace">
+            <div class="trace-heading"><code>onedp graph discover 1</code><button type="button" data-replay hidden>Replay trace</button><button type="button" data-skip hidden>Skip</button></div>
+            <ol class="trace-path" aria-label="Recorded evidence path"><li>onedp</li><li>Snapshot 1</li><li><code>field.csv</code></li><li>120 plots</li></ol>
+          </div>
+          <div class="chat-response" hidden>
+            <p>We have <strong>120 synthetic plots</strong> in <code>field.csv</code>. Each records grass cover, clover cover, and harvested kilograms.</p><p class="plot-example"><strong>P001</strong> <span>27% grass</span> <span>22% clover</span> <span>117 kg harvested</span></p>
+            <p class="chat-note"><strong>CLI</strong> Discovery sampled 32 rows for the schema. <strong>File check</strong> The count and example come from the saved CSV.</p>
+            <details class="chat-raw">
+              <summary>Inspect recorded evidence</summary>
+              <h4>CLI stdout · <code>onedp graph discover 1</code></h4>
+              <pre tabindex="0"><code>{
+  &quot;config_status&quot;: &quot;missing&quot;,
+  &quot;extractor&quot;: &quot;graph/4&quot;,
+  &quot;scan_truncated&quot;: false,
+  &quot;schema_version&quot;: 1,
+  &quot;snapshot&quot;: 1,
+  &quot;sources&quot;: {
+    &quot;items&quot;: [
+      {
+        &quot;digest&quot;: &quot;2e64f1f65883fbe946861441243ec15d011a27225a70544afcbd0002038a6b1a&quot;,
+        &quot;kind&quot;: &quot;schema&quot;,
+        &quot;path&quot;: &quot;field.csv&quot;,
+        &quot;schema&quot;: {
+          &quot;fields&quot;: [
+            {
+              &quot;logical_type&quot;: null,
+              &quot;observed_nullable&quot;: false,
+              &quot;path&quot;: [
+                &quot;plot_id&quot;
+              ],
+              &quot;types&quot;: [
+                &quot;string&quot;
+              ]
+            },
+            {
+              &quot;logical_type&quot;: null,
+              &quot;observed_nullable&quot;: false,
+              &quot;path&quot;: [
+                &quot;grass_pct&quot;
+              ],
+              &quot;types&quot;: [
+                &quot;integer&quot;
+              ]
+            },
+            {
+              &quot;logical_type&quot;: null,
+              &quot;observed_nullable&quot;: false,
+              &quot;path&quot;: [
+                &quot;clover_pct&quot;
+              ],
+              &quot;types&quot;: [
+                &quot;integer&quot;
+              ]
+            },
+            {
+              &quot;logical_type&quot;: null,
+              &quot;observed_nullable&quot;: false,
+              &quot;path&quot;: [
+                &quot;harvest_kg&quot;
+              ],
+              &quot;types&quot;: [
+                &quot;integer&quot;
+              ]
+            }
+          ],
+          &quot;format&quot;: &quot;csv&quot;,
+          &quot;sampled_rows&quot;: 32,
+          &quot;status&quot;: &quot;sampled&quot;,
+          &quot;truncated&quot;: true
+        }
+      }
+    ],
+    &quot;truncated&quot;: false
+  }
+}</code></pre>
+              <h4>Restored field.csv · first two lines</h4>
+              <pre tabindex="0"><code>plot_id,grass_pct,clover_pct,harvest_kg
+P001,27,22,117</code></pre>
+
+            </details>
+          </div>
+        </div>
+      </div>
+    </article></template><template id="turn-cleaning">
+    <article class="chat-turn" aria-labelledby="question-cleaning">
+      <div class="chat-question" tabindex="-1">
+        <h3 id="question-cleaning">Did any field plots disappear during processing?</h3>
+        <button type="button" class="chat-copy" aria-label="Copy question" hidden>Copy</button>
+        <span class="sr-only" data-copy-status role="status"></span>
+      </div>
+      <div class="chat-agent">
+        <img src="onedp-robot.png" alt="" width="34" height="34">
+        <div class="chat-reply">
+          <div class="chat-trace">
+            <div class="trace-heading"><code>onedp diff 2 3</code><button type="button" data-replay hidden>Replay trace</button><button type="button" data-skip hidden>Skip</button></div>
+            <ol class="trace-path" aria-label="Recorded evidence path"><li>onedp</li><li>Snapshots 2 → 3</li><li><code>features.csv</code></li><li>120 → 120 plots</li></ol>
+          </div>
+          <div class="chat-response" hidden>
+            <p><strong>No. All 120 plots kept their IDs, order, and original values.</strong> Processing added total cover. For P001, 27% grass plus 22% clover gives 49% total cover.</p>
+            <p class="chat-note"><strong>CLI</strong> The diff shows <code>features.csv</code> was added. <strong>File check</strong> The row comparison used both saved CSVs.</p>
+            <details class="chat-raw">
+              <summary>Inspect recorded evidence</summary>
+              <h4>CLI stdout · <code>onedp diff 2 3</code></h4>
+              <pre tabindex="0"><code>A	&quot;features.csv&quot;	-	ca34ea4fd234cae1bf2e5954a5535f4ba3d989beb7c18c06bbe6d157ec36754a (2180 bytes, -x)</code></pre>
+              <h4>Restored features.csv · first two lines</h4>
+              <pre tabindex="0"><code>plot_id,grass_pct,clover_pct,harvest_kg,total_cover_pct
+P001,27,22,117,49</code></pre>
+
+            </details>
+          </div>
+        </div>
+      </div>
+    </article></template><template id="turn-model">
+    <article class="chat-turn" aria-labelledby="question-model">
+      <div class="chat-question" tabindex="-1">
+        <h3 id="question-model">Which model predicted the harvest more accurately?</h3>
+        <button type="button" class="chat-copy" aria-label="Copy question" hidden>Copy</button>
+        <span class="sr-only" data-copy-status role="status"></span>
+      </div>
+      <div class="chat-agent">
+        <img src="onedp-robot.png" alt="" width="34" height="34">
+        <div class="chat-reply">
+          <div class="chat-trace">
+            <div class="trace-heading"><code>onedp diff 4 5</code><button type="button" data-replay hidden>Replay trace</button><button type="button" data-skip hidden>Skip</button></div>
+            <ol class="trace-path" aria-label="Recorded evidence path"><li>onedp</li><li>Snapshots 4 → 5</li><li><code>metrics.json</code></li><li>4.80 kg MAE</li></ol>
+          </div>
+          <div class="chat-response" hidden>
+            <p><strong>Grass plus clover predicted harvest more accurately.</strong> Both models were fit on 90 plots and scored on the same 30 held-out plots.</p>
+          <figure class="chat-bars"><figcaption>Mean absolute error in kg · lower is better</figcaption>
+            <div><span>Grass only</span><meter min="0" max="20" value="18.6582" aria-label="Grass-only mean absolute error">18.66</meter><strong>18.66</strong></div>
+            <div><span>Grass + clover</span><meter min="0" max="20" value="4.8044" aria-label="Grass plus clover mean absolute error">4.80</meter><strong>4.80</strong></div>
+          </figure><p><strong>Inference</strong> Total cover captures both inputs the generator uses to set harvest. One synthetic split tells us little about real farms.</p>
+            <p class="chat-note"><strong>CLI</strong> The diff shows when <code>metrics.json</code> appeared. <strong>File check</strong> The error values are in that file.</p>
+            <details class="chat-raw">
+              <summary>Inspect recorded evidence</summary>
+              <h4>CLI stdout · <code>onedp diff 4 5</code></h4>
+              <pre tabindex="0"><code>A	&quot;metrics.json&quot;	-	e80480a59251e6c9377b71e4c37a94289c01a4ae11435528839266852f2afb25 (574 bytes, -x)</code></pre>
+              <h4>Restored metrics.json</h4>
+              <pre tabindex="0"><code>{
+  &quot;train_rows&quot;: 90,
+  &quot;test_rows&quot;: 30,
+  &quot;test_plot_ids&quot;: [
+    &quot;P055&quot;,
+    &quot;P108&quot;,
+    &quot;P066&quot;,
+    &quot;P083&quot;,
+    &quot;P035&quot;,
+    &quot;P053&quot;,
+    &quot;P116&quot;,
+    &quot;P025&quot;,
+    &quot;P010&quot;,
+    &quot;P008&quot;,
+    &quot;P021&quot;,
+    &quot;P091&quot;,
+    &quot;P030&quot;,
+    &quot;P015&quot;,
+    &quot;P079&quot;,
+    &quot;P098&quot;,
+    &quot;P003&quot;,
+    &quot;P102&quot;,
+    &quot;P041&quot;,
+    &quot;P051&quot;,
+    &quot;P105&quot;,
+    &quot;P082&quot;,
+    &quot;P042&quot;,
+    &quot;P029&quot;,
+    &quot;P027&quot;,
+    &quot;P040&quot;,
+    &quot;P016&quot;,
+    &quot;P076&quot;,
+    &quot;P095&quot;,
+    &quot;P009&quot;
+  ],
+  &quot;baseline&quot;: {
+    &quot;feature&quot;: &quot;grass_pct&quot;,
+    &quot;mae_kg&quot;: 18.6582
+  },
+  &quot;improved&quot;: {
+    &quot;feature&quot;: &quot;total_cover_pct&quot;,
+    &quot;mae_kg&quot;: 4.8044
+  }
+}</code></pre>
+
+            </details>
+          </div>
+        </div>
+      </div>
+    </article></template><template id="turn-number">
+    <article class="chat-turn" aria-labelledby="question-number">
+      <div class="chat-question" tabindex="-1">
+        <h3 id="question-number">How was the harvest prediction error calculated?</h3>
+        <button type="button" class="chat-copy" aria-label="Copy question" hidden>Copy</button>
+        <span class="sr-only" data-copy-status role="status"></span>
+      </div>
+      <div class="chat-agent">
+        <img src="onedp-robot.png" alt="" width="34" height="34">
+        <div class="chat-reply">
+          <div class="chat-trace">
+            <div class="trace-heading"><code>onedp lineage 5</code><button type="button" data-replay hidden>Replay trace</button><button type="button" data-skip hidden>Skip</button></div>
+            <ol class="trace-path" aria-label="Recorded evidence path"><li>onedp</li><li>Snapshot 5 ← 4</li><li><code>metrics.json</code></li><li>4.8044 kg MAE</li></ol>
+          </div>
+          <div class="chat-response" hidden>
+            <p><strong>4.80 kg</strong> is the rounded value of <code>4.8044</code> in <code>metrics.json</code>. <code>train.py</code> averaged the absolute differences between predicted and actual harvest across the 30 test plots.</p>
+            <p class="chat-note"><strong>CLI</strong> Lineage links snapshot 5 to before snapshot 4, records the command and exit code, and lists the saved file. <strong>Code check</strong> The script defines how the metric was calculated.</p>
+            <details class="chat-raw">
+              <summary>Inspect recorded evidence</summary>
+              <h4>CLI stdout · <code>onedp lineage 5</code></h4>
+              <pre tabindex="0"><code>{&quot;schema_version&quot;:1,&quot;snapshot&quot;:{
+  &quot;id&quot;: 5,
+  &quot;parent&quot;: 4,
+  &quot;created_at&quot;: 1798734987,
+  &quot;message&quot;: &quot;After ETL&quot;,
+  &quot;run&quot;: {
+    &quot;before&quot;: 4,
+    &quot;command&quot;: [
+      &quot;python3&quot;,
+      &quot;-I&quot;,
+      &quot;-B&quot;,
+      &quot;train.py&quot;
+    ],
+    &quot;exit_code&quot;: 0
+  }
+},&quot;files&quot;:{&quot;.gitignore&quot;:{&quot;digest&quot;:&quot;136528aee0556a58c45cf2622aad85a9c59a8bafb6931833f26ac4aa48f31c94&quot;,&quot;size&quot;:9,&quot;executable&quot;:false},&quot;features.csv&quot;:{&quot;digest&quot;:&quot;ca34ea4fd234cae1bf2e5954a5535f4ba3d989beb7c18c06bbe6d157ec36754a&quot;,&quot;size&quot;:2180,&quot;executable&quot;:false},&quot;field.csv&quot;:{&quot;digest&quot;:&quot;2e64f1f65883fbe946861441243ec15d011a27225a70544afcbd0002038a6b1a&quot;,&quot;size&quot;:1804,&quot;executable&quot;:false},&quot;generate.py&quot;:{&quot;digest&quot;:&quot;6bfd6063cf55c7880e256682dc540d2997118a4e9807d92ffd24ff0c3f119e14&quot;,&quot;size&quot;:694,&quot;executable&quot;:false},&quot;metrics.json&quot;:{&quot;digest&quot;:&quot;e80480a59251e6c9377b71e4c37a94289c01a4ae11435528839266852f2afb25&quot;,&quot;size&quot;:574,&quot;executable&quot;:false},&quot;onedp.json&quot;:{&quot;digest&quot;:&quot;d66362ca648553ac4798904e51c59f452efde805042fc79ce96988e884ffe5f3&quot;,&quot;size&quot;:49,&quot;executable&quot;:false},&quot;process.py&quot;:{&quot;digest&quot;:&quot;2ffc8e8302d25934aec93abeb0ac408b077878be124e20c0b1205ee90bb82133&quot;,&quot;size&quot;:1332,&quot;executable&quot;:false},&quot;train.py&quot;:{&quot;digest&quot;:&quot;ad4fb4468e248fb0bff285e9495250b426f8963320ba6f09e355ac45e2ac4c7b&quot;,&quot;size&quot;:1399,&quot;executable&quot;:false}},&quot;gaps&quot;:[&quot;File entries describe observed bytes and do not establish process reads or writes.&quot;]}</code></pre>
+              <h4>Restored metrics.json</h4>
+              <pre tabindex="0"><code>{
+  &quot;train_rows&quot;: 90,
+  &quot;test_rows&quot;: 30,
+  &quot;test_plot_ids&quot;: [
+    &quot;P055&quot;,
+    &quot;P108&quot;,
+    &quot;P066&quot;,
+    &quot;P083&quot;,
+    &quot;P035&quot;,
+    &quot;P053&quot;,
+    &quot;P116&quot;,
+    &quot;P025&quot;,
+    &quot;P010&quot;,
+    &quot;P008&quot;,
+    &quot;P021&quot;,
+    &quot;P091&quot;,
+    &quot;P030&quot;,
+    &quot;P015&quot;,
+    &quot;P079&quot;,
+    &quot;P098&quot;,
+    &quot;P003&quot;,
+    &quot;P102&quot;,
+    &quot;P041&quot;,
+    &quot;P051&quot;,
+    &quot;P105&quot;,
+    &quot;P082&quot;,
+    &quot;P042&quot;,
+    &quot;P029&quot;,
+    &quot;P027&quot;,
+    &quot;P040&quot;,
+    &quot;P016&quot;,
+    &quot;P076&quot;,
+    &quot;P095&quot;,
+    &quot;P009&quot;
+  ],
+  &quot;baseline&quot;: {
+    &quot;feature&quot;: &quot;grass_pct&quot;,
+    &quot;mae_kg&quot;: 18.6582
+  },
+  &quot;improved&quot;: {
+    &quot;feature&quot;: &quot;total_cover_pct&quot;,
+    &quot;mae_kg&quot;: 4.8044
+  }
+}</code></pre>
+              <h4>train.py · scoring code</h4><pre tabindex="0"><code>    errors = [
+        abs(intercept + slope * int(row[feature]) - int(row[&quot;harvest_kg&quot;]))
+        for row in test
+    ]
+    return {&quot;feature&quot;: feature, &quot;mae_kg&quot;: round(mean(errors), 4)}</code></pre>
+            </details>
+          </div>
+        </div>
+      </div>
+    </article></template>
+  </div>
+</section>
+<section class="wrap routes" aria-labelledby="routes-title">
+  <h2 id="routes-title">Developer docs</h2>
+  <div class="cards">
+    <a href="guide.html#verify"><strong>Verify the local install</strong><small>Test snapshots, comparison, and recovery with synthetic files.</small></a>
+    <a href="reference.html"><strong>CLI reference</strong><small>Inspect history, compare snapshots, and query the graph.</small></a>
+    <a href="guide.html#recovery"><strong>Recover a snapshot</strong><small>Restore one file or a complete tree to a fresh path.</small></a>
+  </div>
+</section>
+</main>
+<footer class="foot"><div class="wrap"><p class="minor">onedp · 0.1.0 draft preview</p><nav aria-label="Footer"><a href="contribute.html#license">Apache-2.0</a><a href="guide.html#recovery">Recovery</a><a href="reference.html#limits">Limits</a></nav></div></footer>
+</body></html>

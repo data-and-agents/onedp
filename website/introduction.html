@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Introduction · onedp</title>
+<link rel="icon" type="image/png" sizes="32x32" href="onedp-favicon.png">
+<link rel="stylesheet" href="site.css"><script src="site.js" defer></script></head>
+<body><a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap"><a class="brand" href="index.html"><img class="mark" src="onedp-robot.png" alt="" width="40" height="40">onedp</a><nav class="nav" aria-label="Main"><a href="index.html">Overview</a><a href="introduction.html" aria-current="page">Introduction</a><a href="guide.html">Get started</a><a href="reference.html">CLI reference</a><a href="integrations.html">Integrations</a><a href="release.html">Release</a><a href="contribute.html">Contribute</a></nav><span class="version">0.1.0 · DRAFT PREVIEW</span></div></header>
+<main class="wrap doc" id="main">
+<nav class="toc" aria-label="On this page"><span class="tiny">On this page</span><a href="#why">Why onedp</a><a href="#ml">ML engineering</a><a href="#data">Data engineering</a><a href="#next">Get started</a></nav>
+<article>
+
+<img class="introduction-mark" src="onedp-robot.png" alt="" width="72" height="72">
+<h1>Version your pipeline with its data</h1>
+<p class="lead">A training score drops or a report loses rows. The code changed, the input file was overwritten, and the team needs to know what happened. onedp keeps saved versions of the pipeline so you can inspect and recover them.</p>
+<section id="why">
+<h2>What you can look up</h2>
+<p>Save code, data, and configuration together. When onedp runs a pipeline, its history can link the recorded command to the saved before and after trees. Use a file diff to locate changes and restore an earlier version to a separate location.</p>
+<p>The knowledge graph organizes evidence from saved files and supported tools by snapshot. Use it to find sources and check coverage. The onedp agent skill guides the agent through inspecting history, checking the files, and explaining what it found.</p>
+</section>
+<section id="ml">
+<h2>ML engineering · A score changed</h2>
+<div class="code setup-prompt">
+<div class="code-head"><button type="button" hidden>Copy prompt</button><span role="status"></span></div>
+<div class="setup-prompt-text" data-copy-source><p>Compare my last two training runs. Show what changed in the data, code, and reported score, and tell me what we can verify.</p></div>
+</div>
+<p>The agent checks the run history, compares saved training code and data, and reads the saved evaluation output. You learn which inputs or settings changed and what score the pipeline reported. If the changes could have several causes, a controlled rerun can test them.</p>
+</section>
+<section id="data">
+<h2>Data engineering · A report lost rows</h2>
+<div class="code setup-prompt">
+<div class="code-head"><button type="button" hidden>Copy prompt</button><span role="status"></span></div>
+<div class="setup-prompt-text" data-copy-source><p>Check whether my pipeline dropped rows in its last run. Show which rows changed and help me recover the earlier data.</p></div>
+</div>
+<p>The agent compares saved versions, checks the table schema, and counts and matches rows in the saved files. You learn which keys are missing or changed. A restored copy gives you the earlier data for recovery or a rerun.</p>
+</section>
+<section id="next">
+<h2>Try it on a pipeline</h2>
+<p><a href="guide.html">Set up onedp</a> or read about the supported <a href="integrations.html">integrations</a>.</p>
+</section>
+
+</article></main>
+<footer class="foot"><div class="wrap"><p class="minor">onedp · 0.1.0 draft preview</p><nav aria-label="Footer"><a href="contribute.html#license">Apache-2.0</a><a href="guide.html#recovery">Recovery</a><a href="reference.html#limits">Limits</a></nav></div></footer>
+</body></html>

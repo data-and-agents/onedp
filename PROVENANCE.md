@@ -1,9 +1,10 @@
 # Source provenance and licensing
 
 Aaron Mathew contributed the original onedp source, regression tests, usage
-guides, and graph skill. See the [project notice](NOTICE). The examples and
-the dbt and OpenLineage test fixtures use synthetic data. Schema URLs identify
-the formats those fixtures represent.
+guides, and onedp skill. See the [project notice](NOTICE). The dbt and
+OpenLineage test fixtures use synthetic data. Schema URLs identify the formats
+those fixtures represent. See the [GrassClover data terms and citation](examples/grassclover/DATA.md)
+for the public biomass example.
 
 onedp uses the [Apache License, Version 2.0](LICENSE). Third-party components
 retain their own licenses and notices.

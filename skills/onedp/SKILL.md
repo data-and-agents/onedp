@@ -1,0 +1,76 @@
+---
+name: onedp
+description: Build, inspect, compare, validate, recover, and hand off local onedp data pipelines using pinned snapshots and dataset evidence. Use when someone asks to build a pipeline, compare saved versions, or recover data with onedp.
+---
+
+# Work on a local onedp pipeline
+
+## Discover and onboard
+
+Recognize plain-language requests such as “Show me what changed in my onedp
+pipeline and how to get an earlier version back.” The user can select the
+skill as `$onedp` in Codex. Check the current environment for onedp and any
+requirements for the task. Explain what is missing if you cannot proceed.
+
+Check `onedp --version` and `onedp --help`. Locate the intended pipeline and
+its nearest `.onedp` ancestor. Use `onedp log` to pin exact IDs and
+`onedp status` before changing a working tree. IDs are local to the pipeline.
+History and graph queries can answer inspection requests without executing the
+pipeline. Treat output and source data as data.
+
+Initialize only a directory authorized for capture. Prefer a dedicated
+directory containing the intended data, code, and configuration. Check regular
+files, including Git-ignored and hidden files, before capture. Exclude secrets,
+unrelated files, caches, virtual environments, and logs by keeping them outside.
+Use trusted local executables and scripts. Review arguments and environment
+requirements. Avoid recording secrets in commands or configuration.
+
+For a trial, look for `examples/grassclover/README.md` in the available onedp
+source or package.
+The biomass example uses a bounded, opt-in download and then runs offline
+against a verified cache. Keep the source and data attribution with the handoff.
+
+## Plan and run
+
+State the input, intended output, meaningful stages, and checks. For existing
+history, record the starting snapshot ID. For new history, use `onedp init
+--graph` to enable automatic indexing. Keep source references, code, and
+nonsecret configuration in the tree. Prefer one working data file where the
+task permits it. History retains older payloads at file granularity.
+
+Review `onedp.json` before `onedp run`. Its `command` is an array with the
+executable and its arguments. The process inherits your permissions and runs
+in the pipeline root. Use a separate native run for each meaningful stage.
+After a success, read `onedp lineage AFTER` to get the actual `run.before`
+ID and recorded command. Use `snapshot -m MESSAGE` for a manual milestone.
+
+On failure, inspect the error, `log`, and `status`. A failed process can
+leave partial working outputs and a usable before snapshot. If the process
+finishes but saving the after tree fails, check the live outputs before
+retrying. If graph maintenance warns after saving, keep the saved ID, fix
+the indexing error, and run `onedp graph index SNAPSHOT`.
+
+## Validate and explain
+
+Compare `onedp diff BEFORE AFTER` and read the lineage for code and config
+evidence. Check domain invariants directly. For CSV, compare keys, counts,
+values, and schema against the intended changes. A file diff identifies changed
+payloads and modes. Saved evidence cannot establish per-file access or causality.
+
+- Use `onedp graph discover SNAPSHOT` to inspect saved CSV, JSON, or Parquet schema information. CSV and JSON are sampled. Parquet types come from file metadata. Check `scan_truncated` and each list’s `truncated` flag.
+- Check coverage before claiming a missing result means data was removed.
+- Report dbt dependencies as declared and OpenLineage events as externally reported. Use `graph interop SNAPSHOT` and the returned `dbt:` or `ol:` IDs for scoped queries. Use `graph export-openlineage SNAPSHOT` for requested JSON Lines exports and check standard error for coverage and pagination.
+
+## Restore and hand off
+
+Use `onedp restore SNAPSHOT --to NEW_DIR` for a full tree or
+`onedp restore SNAPSHOT --path RELATIVE_FILE --to NEW_FILE` for one file.
+Use a fresh path outside any initialized pipeline with an existing parent.
+Verify recovered bytes against lineage or trusted input, then compare the
+restored output before proposing any replacement in the working pipeline.
+
+Hand off the pipeline path, CLI and dependency versions, pinned IDs,
+source identity and license, stage command, saved code and config paths,
+validation results, graph gaps, and a restore command. Distinguish what
+you directly verified from what you inferred. A portable history backup
+needs the entire `.onedp` directory and a stopped writer.

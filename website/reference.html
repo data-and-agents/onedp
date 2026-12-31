@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CLI reference · onedp</title><link rel="icon" type="image/png" sizes="32x32" href="onedp-favicon.png"><link rel="stylesheet" href="site.css"><script src="site.js" defer></script></head>
+<body><a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap"><a class="brand" href="index.html"><img class="mark" src="onedp-robot.png" alt="" width="40" height="40">onedp</a><nav class="nav" aria-label="Main"><a href="index.html">Overview</a><a href="introduction.html">Introduction</a><a href="guide.html">Get started</a><a href="reference.html" aria-current="page">CLI reference</a><a href="integrations.html">Integrations</a><a href="release.html">Release</a><a href="contribute.html">Contribute</a></nav><span class="version">0.1.0 · DRAFT PREVIEW</span></div></header>
+<main class="wrap doc" id="main"><nav class="toc" aria-label="On this page">
+<span class="tiny">On this page</span>
+<a href="#evidence">Evidence and coverage</a>
+<a href="#limits">Local storage and recovery</a>
+<a href="#snapshots">Snapshot commands</a>
+<a href="#graph">Graph commands</a>
+<a href="integrations.html">Integrations</a>
+</nav><article><h1>CLI reference</h1><p class="lead">Commands use the nearest initialized pipeline. Run onedp --help or onedp graph --help for usage.</p>
+<section id="evidence">
+<h2>Evidence and coverage</h2>
+<p>A snapshot saves the regular files seen in one pipeline. Use a snapshot ID to look up a saved version. A file comparison shows which saved files changed. A run records the command and the observed before and after trees when both captures succeed. It does not track which files the process read or wrote.</p>
+<p>Discovery reads table and field information from saved CSV, JSON, and Parquet files. CSV and JSON results come from samples. Parquet types come from file metadata. See <a href="integrations.html">Integrations</a> for tool-specific inputs and outputs.</p>
+<p>Check <code>scan_truncated</code> for a limited discovery scan and <code>truncated</code> for a limited result list. Check source status for missing or partial inputs, unresolved references, and unsupported formats. A missing result can mean onedp could not inspect the evidence. Restore the saved files and compare them directly when you need a complete check.</p>
+</section>
+<section id="limits">
+<h2>Local storage and recovery</h2>
+<ul>
+<li>Each pipeline keeps its own history. New pipelines save a catalog and content packs under <code>.onedp</code>. Identical file bytes share storage within that pipeline. Changed files add stored bytes, and indexes use additional space.</li>
+<li>Snapshots allow up to 256 MiB per file, 1 GiB per saved tree, 4 GiB for the history catalog, and 64 directory levels.</li>
+<li>Capture skips symlinks, Git metadata, onedp state, and nested pipelines. Regular files covered by Git ignore rules are still eligible. Keep secrets and unrelated files outside the pipeline.</li>
+<li>Restore a file or a whole snapshot to a fresh path outside initialized pipelines. Restore verifies the saved bytes and preserves the owner executable bit. Timestamps and empty directories are outside the saved format. See <a href="guide.html#recovery">Recover a snapshot</a>.</li>
+<li>Stop other writers before capture or backup. Capture reads files as it scans the tree. Back up the entire <code>.onedp</code> directory to keep the catalog and saved bytes together.</li>
+</ul>
+</section>
+<section id="snapshots"><h2>Snapshot commands</h2><dl class="def"><div><dt><code>onedp init [--graph | --no-graph]</code></dt><dd>Initialize a pipeline in the current directory. The flag controls automatic graph maintenance.</dd></div><div><dt><code>onedp snapshot [-m MESSAGE]</code></dt><dd>Save regular files and print the snapshot ID.</dd></div><div><dt><code>onedp status</code></dt><dd>List working-tree changes since the latest snapshot.</dd></div><div><dt><code>onedp log [-n N]</code></dt><dd>List recent snapshots newest first. Defaults to 20.</dd></div><div><dt><code>onedp diff [FROM] [TO]</code></dt><dd>Compare two snapshots, or compare the selected or latest snapshot with the working tree.</dd></div><div><dt><code>onedp restore [SNAPSHOT] [--to DEST]</code></dt><dd>Restore a whole snapshot to a fresh directory. With no snapshot ID, restore the latest.</dd></div><div><dt><code>onedp restore [SNAPSHOT] --path PATH --to FILE</code></dt><dd>Restore one file by its exact pipeline-relative path.</dd></div><div><dt><code>onedp lineage [SNAPSHOT]</code></dt><dd>List saved file, parent, and recorded execution evidence. Defaults to the latest snapshot.</dd></div><div><dt><code>onedp run</code></dt><dd>Execute the argument vector in trusted onedp.json with your permissions. Captures the before tree, then captures the after tree on process success. A failed process can leave working changes.</dd></div></dl><p><code>diff</code> and <code>lineage</code> accept <code>--limit N</code> and <code>--after PATH</code>. Use the last returned logical path to continue in UTF-8 byte order.</p></section>
+<section id="graph"><h2>Graph commands</h2><dl class="def"><div><dt><code>onedp graph index SNAPSHOT [--rebuild]</code></dt><dd>Create or refresh a saved snapshot’s graph projection.</dd></div><div><dt><code>onedp graph discover [SNAPSHOT]</code></dt><dd>Inspect CSV, JSON, or Parquet schema information. Defaults to the latest.</dd></div><div><dt><code>onedp graph context SNAPSHOT [--dataset ID]</code></dt><dd>List dataset coverage and entity IDs.</dd></div><div><dt><code>onedp graph explain SNAPSHOT ENTITY</code></dt><dd>Show one entity’s source and status.</dd></div><div><dt><code>onedp graph neighbors SNAPSHOT ENTITY</code></dt><dd>List direct relationships.</dd></div><div><dt><code>onedp graph changes FROM TO [--dataset ID]</code></dt><dd>Compare two saved graphs.</dd></div><div><dt><code>onedp graph impact FROM TO ENTITY</code></dt><dd>Compare one entity and its direct relationships.</dd></div></dl><p>Graph reads use saved snapshots. Discovery can read saved evidence without an index. For other queries, index each selected snapshot or enable automatic graph maintenance. Graph query lists default to 20 items. Use <code>--limit</code> from 1 to 100 and check <code>truncated</code>. Discovery also reports <code>scan_truncated</code>.</p></section>
+</article></main>
+<footer class="foot"><div class="wrap"><p class="minor">onedp · 0.1.0 draft preview</p><nav aria-label="Footer"><a href="contribute.html#license">Apache-2.0</a><a href="guide.html#recovery">Recovery</a><a href="reference.html#limits">Limits</a></nav></div></footer>
+</body></html>

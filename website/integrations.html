@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Integrations · onedp</title>
+<link rel="icon" type="image/png" sizes="32x32" href="onedp-favicon.png">
+<link rel="stylesheet" href="site.css"></head>
+<body><a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap"><a class="brand" href="index.html"><img class="mark" src="onedp-robot.png" alt="" width="40" height="40">onedp</a><nav class="nav" aria-label="Main"><a href="index.html">Overview</a><a href="introduction.html">Introduction</a><a href="guide.html">Get started</a><a href="reference.html">CLI reference</a><a href="integrations.html" aria-current="page">Integrations</a><a href="release.html">Release</a><a href="contribute.html">Contribute</a></nav><span class="version">0.1.0 · DRAFT PREVIEW</span></div></header>
+<main class="wrap doc" id="main">
+<nav class="toc" aria-label="On this page"><span class="tiny">On this page</span><a href="#dbt">dbt</a><a href="#openlineage">OpenLineage</a><a href="#limits">Import limits</a><a href="#storage">Storage and file formats</a></nav>
+<article>
+
+<h1>Integrations</h1>
+<p class="lead">Inspect saved artifacts alongside the rest of your pipeline. onedp reads files in a snapshot. The commands below work locally.</p>
+<p>Save the artifact in your pipeline and keep the snapshot ID. Index that snapshot with <code>onedp graph index SNAPSHOT</code> if automatic indexing is off.</p>
+<section id="dbt">
+<h2>dbt</h2>
+<p><strong>Input.</strong> Save a dbt v12 <code>manifest.json</code> anywhere inside the pipeline.</p>
+<p><strong>What you get.</strong> Inspect declared dependencies and unresolved references with <code>onedp graph interop SNAPSHOT</code>. Use <code>onedp graph changes BEFORE AFTER</code> to compare evidence across two indexed snapshots.</p>
+<p>Use it to see which declared dependencies changed between builds. The manifest describes what dbt declares. The importer does not run dbt or read execution results.</p>
+</section>
+<section id="openlineage">
+<h2>OpenLineage</h2>
+<p><strong>Input.</strong> Save RunEvents using schema 1-0-5 or 2-0-2 in <code>openlineage.json</code>, <code>openlineage.jsonl</code>, or <code>openlineage.ndjson</code>. A filename suffix after <code>openlineage-</code> is also supported.</p>
+<p><strong>What you get.</strong> Use <code>onedp graph interop SNAPSHOT</code> to see reported jobs, runs, and datasets. Run <code>onedp graph export-openlineage SNAPSHOT</code> to write the supported fields as JSON Lines to standard output. Page through results with <code>--limit</code> and <code>--offset</code>. Export omits facets and extensions and reports coverage gaps to standard error.</p>
+<p>Use it to inspect what another tool reported about a run. Use onedp’s own run history to see commands that onedp recorded running.</p>
+</section>
+<section id="limits">
+<h2>Import limits</h2>
+<p>Per snapshot, onedp checks up to 16 recognized artifacts, 8 MiB per file, and 32 MiB total. A dbt manifest is limited to 4,096 resources and 256 dependencies per resource. OpenLineage is limited to 512 events per artifact and 32 datasets per input or output list. Check source status and truncation before interpreting missing results. Shared names alone do not connect entities across formats.</p>
+</section>
+<section id="storage">
+<h2>Storage and file formats</h2>
+<p>SQLite is onedp’s local history catalog. CSV, JSON, and Parquet are saved file formats that onedp can inspect. onedp has no live database connectors. See the <a href="reference.html#evidence">CLI reference</a> for discovery and storage limits.</p>
+</section>
+
+</article></main>
+<footer class="foot"><div class="wrap"><p class="minor">onedp · 0.1.0 draft preview</p><nav aria-label="Footer"><a href="contribute.html#license">Apache-2.0</a><a href="guide.html#recovery">Recovery</a><a href="reference.html#limits">Limits</a></nav></div></footer>
+</body></html>
