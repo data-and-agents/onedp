@@ -1980,3 +1980,25 @@ fn json_parse_errors_use_json_envelope_and_preserve_help_and_version() {
     assert_eq!(plain.status.code(), Some(2));
     assert!(plain.stderr.starts_with(b"error: unexpected argument"));
 }
+
+#[cfg(unix)]
+#[test]
+fn run_terminated_by_signal_records_and_returns_signal_exit_code() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init"]);
+    fs::write(
+        root.join("onedp.json"),
+        r#"{"command":["sh","-c","kill -TERM $$"]}"#,
+    )
+    .unwrap();
+
+    let output = invoke(&root, &["run"]);
+    assert_eq!(output.status.code(), Some(128 + 15));
+    let failed = lineage(&root, &["lineage", "2"]);
+    assert_eq!(
+        failed["snapshot"]["message"],
+        "After ETL (failed, exit 143)"
+    );
+    assert_eq!(failed["snapshot"]["run"]["before"], 1);
+    assert_eq!(failed["snapshot"]["run"]["exit_code"], 143);
+}
