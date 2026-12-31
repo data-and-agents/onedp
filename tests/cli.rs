@@ -1827,3 +1827,86 @@ fn inferred_graph_rechecks_image_root_membership_and_repairs_damaged_parts() {
     graph(&root, &["index", "2", "--rebuild"]);
     assert_eq!(context, graph(&root, &["context", "2"]));
 }
+
+#[test]
+fn ignore_rules_skip_gitignored_and_onedpignored_files() {
+    let (_temp, root) = fixture();
+    run(&root, &["init"]);
+    fs::write(root.join(".gitignore"), "/.onedp/\n.env\n.venv/\n*.tmp\n").unwrap();
+    fs::write(root.join(".onedpignore"), "scratch/\n!keep.tmp\n").unwrap();
+    fs::create_dir_all(root.join(".git/info")).unwrap();
+    fs::write(root.join(".git/info/exclude"), "local.bak\n").unwrap();
+    fs::write(
+        root.join("onedp.json"),
+        r#"{"command":[],"exclude":["ignored_by_config.csv"]}"#,
+    )
+    .unwrap();
+
+    fs::write(root.join(".env"), "TOKEN=secret\n").unwrap();
+    fs::create_dir_all(root.join(".venv")).unwrap();
+    fs::write(root.join(".venv/lib.py"), "x = 1\n").unwrap();
+    fs::create_dir_all(root.join("scratch")).unwrap();
+    fs::write(root.join("scratch/notes.txt"), "tmp\n").unwrap();
+    fs::write(root.join("drop.tmp"), "drop\n").unwrap();
+    fs::write(root.join("keep.tmp"), "keep\n").unwrap();
+    fs::write(root.join("local.bak"), "bak\n").unwrap();
+    fs::write(root.join("ignored_by_config.csv"), "a\n1\n").unwrap();
+    fs::write(root.join("data.csv"), "id,v\n1,2\n").unwrap();
+
+    assert_eq!(run(&root, &["snapshot", "-m", "clean"]).trim(), "1");
+    let files = lineage(&root, &["lineage", "1"])["files"]
+        .as_object()
+        .unwrap()
+        .clone();
+    assert!(files.contains_key("data.csv"));
+    assert!(files.contains_key("keep.tmp"));
+    assert!(!files.contains_key(".env"));
+    assert!(!files.contains_key(".venv/lib.py"));
+    assert!(!files.contains_key("scratch/notes.txt"));
+    assert!(!files.contains_key("drop.tmp"));
+    assert!(!files.contains_key("local.bak"));
+    assert!(!files.contains_key("ignored_by_config.csv"));
+
+    // Status also respects ignore rules.
+    assert!(run(&root, &["status"]).contains("Working tree clean"));
+}
+
+#[test]
+fn secret_gate_blocks_non_ignored_secrets_unless_explicitly_allowed() {
+    let (_temp, root) = fixture();
+    run(&root, &["init"]);
+    fs::write(root.join("data.csv"), "id\n1\n").unwrap();
+    assert_eq!(run(&root, &["snapshot", "-m", "base"]).trim(), "1");
+
+    // Non-ignored .env is refused, leaving catalog at snapshot 1.
+    fs::write(root.join(".env"), "API_KEY=secret\n").unwrap();
+    fail(&root, &["snapshot", "-m", "blocked"], "likely secret");
+    assert!(run(&root, &["log"]).lines().count() == 1);
+
+    // .env.example and id_rsa.pub are allowed; server.key is blocked.
+    fs::remove_file(root.join(".env")).unwrap();
+    fs::write(root.join(".env.example"), "API_KEY=\n").unwrap();
+    fs::write(root.join("id_rsa.pub"), "ssh-rsa AAAA\n").unwrap();
+    assert_eq!(run(&root, &["snapshot", "-m", "examples"]).trim(), "2");
+
+    fs::write(root.join("server.key"), "PRIVATE KEY\n").unwrap();
+    fail(&root, &["snapshot", "-m", "key"], "server.key");
+
+    // Explicit --allow-secret overrides the gate.
+    assert_eq!(
+        run(&root, &["snapshot", "-m", "forced", "--allow-secret"]).trim(),
+        "3"
+    );
+    assert!(lineage(&root, &["lineage", "3"])["files"]
+        .as_object()
+        .unwrap()
+        .contains_key("server.key"));
+
+    // Explicit onedp.json include also overrides the gate.
+    fs::write(
+        root.join("onedp.json"),
+        r#"{"command":[],"include":["server.key"]}"#,
+    )
+    .unwrap();
+    assert_eq!(run(&root, &["snapshot", "-m", "included"]).trim(), "4");
+}

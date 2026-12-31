@@ -32,6 +32,9 @@ enum Command {
     Snapshot {
         #[arg(short, long, default_value = "Snapshot")]
         message: String,
+        /// Allow snapshotting files that match the built-in secret deny list.
+        #[arg(long)]
+        allow_secret: bool,
     },
     /// List changes since the latest snapshot.
     Status,
@@ -69,7 +72,11 @@ enum Command {
     #[command(subcommand)]
     Graph(graph::Command),
     /// Run the command in onedp.json with your permissions.
-    Run,
+    Run {
+        /// Allow snapshotting files that match the built-in secret deny list.
+        #[arg(long)]
+        allow_secret: bool,
+    },
 }
 
 #[derive(clap::Args)]
@@ -98,7 +105,10 @@ fn execute(command: Command) -> Result<()> {
     let mut pipeline = Pipeline::discover(&cwd)?;
     match command {
         Command::Init { .. } | Command::Graph(_) => unreachable!(),
-        Command::Snapshot { message } => println!("{}", pipeline.snapshot(&message)?),
+        Command::Snapshot {
+            message,
+            allow_secret,
+        } => println!("{}", pipeline.snapshot(&message, allow_secret)?),
         Command::Status => {
             let head = pipeline.head()?;
             match head {
@@ -137,8 +147,8 @@ fn execute(command: Command) -> Result<()> {
         Command::Lineage { snapshot, page } => {
             pipeline.lineage(snapshot, &page.after, page.limit, std::io::stdout().lock())?
         }
-        Command::Run => {
-            println!("Snapshot {}", pipeline.run()?);
+        Command::Run { allow_secret } => {
+            println!("Snapshot {}", pipeline.run(allow_secret)?);
         }
     }
     Ok(())

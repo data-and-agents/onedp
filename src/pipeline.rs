@@ -140,10 +140,15 @@ struct RunEvidence {
     exit_code: i32,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    #[serde(default)]
     command: Vec<String>,
+    #[serde(default)]
+    exclude: Vec<String>,
+    #[serde(default)]
+    include: Vec<String>,
 }
 
 impl Pipeline {
@@ -440,8 +445,8 @@ impl Pipeline {
         }
     }
 
-    pub(crate) fn snapshot(&mut self, message: &str) -> Result<i64> {
-        let (id, ()) = self.capture(message, None, |_, _, _| Ok(()))?;
+    pub(crate) fn snapshot(&mut self, message: &str, allow_secret: bool) -> Result<i64> {
+        let (id, ()) = self.capture(message, None, allow_secret, |_, _, _| Ok(()))?;
         self.maintain_graph(id);
         Ok(id)
     }
@@ -450,6 +455,7 @@ impl Pipeline {
         &mut self,
         message: &str,
         run: Option<&RunEvidence>,
+        allow_secret: bool,
         validate: impl FnOnce(&Connection, i64, Option<&Path>) -> Result<T>,
     ) -> Result<(i64, T)> {
         if message.len() > MAX_MESSAGE {
@@ -488,7 +494,8 @@ impl Pipeline {
             tx.execute_batch(manifest::STAGING)?;
             tx.execute_batch("PRAGMA temp.cache_size=-128")?;
         }
-        tree::visit(&self.root, |path, mut file, executable| {
+        let filter = load_filter(&self.root, true, allow_secret)?;
+        tree::visit(&self.root, &filter, |path, mut file, executable| {
             stage.set_len(0)?;
             stage.rewind()?;
             let version = budget.observe(path, &mut file, &mut stage, executable)?;
@@ -523,8 +530,8 @@ impl Pipeline {
         Ok((id, validated))
     }
 
-    pub(crate) fn run(&mut self) -> Result<i64> {
-        let (before, config) = self.capture("Before ETL", None, read_config)?;
+    pub(crate) fn run(&mut self, allow_secret: bool) -> Result<i64> {
+        let (before, config) = self.capture("Before ETL", None, allow_secret, read_config)?;
         self.maintain_graph(before);
         let mut args = config.command.iter();
         let program = args.next().expect("validated command");
@@ -545,7 +552,8 @@ impl Pipeline {
             command: config.command,
             exit_code: 0,
         };
-        let (after, ()) = self.capture("After ETL", Some(&evidence), |_, _, _| Ok(()))?;
+        let (after, ()) =
+            self.capture("After ETL", Some(&evidence), allow_secret, |_, _, _| Ok(()))?;
         self.maintain_graph(after);
         Ok(after)
     }
@@ -924,7 +932,8 @@ fn working_files(root: &Path) -> Result<Connection> {
     let tx = db.transaction()?;
     tx.execute_batch("CREATE TABLE working(path TEXT PRIMARY KEY, digest TEXT, size INTEGER, executable INTEGER) WITHOUT ROWID")?;
     let mut budget = TreeBudget::default();
-    tree::visit(root, |path, mut file, executable| {
+    let filter = load_filter(root, false, false)?;
+    tree::visit(root, &filter, |path, mut file, executable| {
         let v = budget.observe(path, &mut file, &mut io::sink(), executable)?;
         tx.prepare_cached("INSERT INTO working VALUES (?1,?2,?3,?4)")?
             .execute(params![path, v.digest, v.size, v.executable])?;
@@ -932,6 +941,40 @@ fn working_files(root: &Path) -> Result<Connection> {
     })?;
     tx.commit()?;
     Ok(db)
+}
+
+fn load_filter(root: &Path, check_secrets: bool, allow_secrets: bool) -> Result<tree::Filter> {
+    let mut filter = tree::Filter {
+        check_secrets,
+        allow_secrets,
+        ..Default::default()
+    };
+    let path = root.join(tree::CONFIG);
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(
+            rustix::fs::OFlags::NOFOLLOW.bits() as i32 | rustix::fs::OFlags::NONBLOCK.bits() as i32,
+        )
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(filter),
+        Err(error) => return Err(error.into()),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Ok(filter);
+    }
+    if meta.len() > MAX_CONFIG {
+        return Err("onedp.json exceeds 64 KiB".into());
+    }
+    let mut text = Vec::new();
+    file.read_to_end(&mut text)?;
+    let config: Config =
+        serde_json::from_slice(&text).map_err(|error| format!("onedp.json: {error}"))?;
+    filter.exclude = config.exclude;
+    filter.include = config.include;
+    Ok(filter)
 }
 
 fn read_config(db: &Connection, id: i64, packs: Option<&Path>) -> Result<Config> {
@@ -1051,7 +1094,7 @@ mod tests {
         let root = scratch.path().canonicalize()?;
         Pipeline::init(&root, Some(false))?;
         let mut pipeline = Pipeline::discover(&root)?;
-        let first = pipeline.snapshot("before")?;
+        let first = pipeline.snapshot("before", false)?;
         let original = pipeline.snapshot_files(first)?;
         for i in 0..160 {
             let name = format!("{i:03}-{}", "x".repeat(100));
@@ -1061,7 +1104,7 @@ mod tests {
         pipeline
             .db
             .pragma_update(Some(DatabaseName::Temp), "max_page_count", 3)?;
-        let error = pipeline.snapshot("full sort").unwrap_err();
+        let error = pipeline.snapshot("full sort", false).unwrap_err();
         assert!(matches!(
             error.downcast_ref::<rusqlite::Error>(),
             Some(rusqlite::Error::SqliteFailure(e,_)) if e.code == rusqlite::ErrorCode::DiskFull
@@ -1071,7 +1114,7 @@ mod tests {
         pipeline
             .db
             .pragma_update(Some(DatabaseName::Temp), "max_page_count", 1024)?;
-        let next = pipeline.snapshot("retry")?;
+        let next = pipeline.snapshot("retry", false)?;
         assert_eq!(next, first + 1);
         assert_eq!(pipeline.snapshot_files(next)?.len(), original.len() + 160);
         Ok(())

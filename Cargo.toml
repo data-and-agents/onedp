@@ -30,6 +30,7 @@ description = "Local ETL pipeline snapshots, restore, and lineage"
 clap = { version = "4", features = ["derive"] }
 csv = "1.4.0"
 hex = "0.4"
+ignore = "0.4"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "pnm"] }
 iri-string = { version = "0.7.17", default-features = false }
 parquet = { version = "60.3.0", default-features = false }
