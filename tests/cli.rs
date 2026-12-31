@@ -2126,3 +2126,16 @@ fn git_exclude_is_read_from_linked_worktree_common_directory() {
     fs::write(root.join(".git"), "invalid\n").unwrap();
     fail(&root, &["snapshot"], "invalid .git file");
 }
+
+#[test]
+fn secret_refusal_returns_policy_exit_code() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init"]);
+    fs::write(root.join(".env"), "TOKEN=synthetic\n").unwrap();
+    let output = invoke(&root, &["snapshot", "--json"]);
+    assert_eq!(output.status.code(), Some(3));
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["code"], 3);
+    assert_eq!(error["error"]["kind"], "refused");
+    assert_eq!(invoke(&root, &["snapshot"]).status.code(), Some(3));
+}
