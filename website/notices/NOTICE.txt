@@ -1,7 +1,0 @@
-onedp
-
-The project history attributes the original onedp source, regression tests,
-usage guides, and graph skill to Aaron Mathew.
-
-The Arrow and compact-thrift attribution is reproduced in
-notices/Apache-Arrow.txt. See PROVENANCE.md for dependency terms and notices.
