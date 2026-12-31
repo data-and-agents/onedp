@@ -11,7 +11,10 @@ use std::{
     ffi::OsStr,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::{
+        fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+        process::ExitStatusExt,
+    },
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -138,6 +141,12 @@ struct RunEvidence {
     before: i64,
     command: Vec<String>,
     exit_code: i32,
+}
+
+pub(crate) struct RunOutcome {
+    pub before: i64,
+    pub after: i64,
+    pub exit_code: i32,
 }
 
 #[derive(Deserialize)]
@@ -523,7 +532,7 @@ impl Pipeline {
         Ok((id, validated))
     }
 
-    pub(crate) fn run(&mut self) -> Result<i64> {
+    pub(crate) fn run(&mut self) -> Result<RunOutcome> {
         let (before, config) = self.capture("Before ETL", None, read_config)?;
         self.maintain_graph(before);
         let mut args = config.command.iter();
@@ -535,19 +544,27 @@ impl Pipeline {
             .map_err(|error| {
                 format!("could not run {program:?} after snapshot {before}: {error}")
             })?;
-        if !status.success() {
-            return Err(
-                format!("ETL failed with {status}; before snapshot {before} is available").into(),
-            );
-        }
+        let exit_code = status
+            .code()
+            .or_else(|| status.signal().map(|sig| 128 + sig))
+            .unwrap_or(1);
         let evidence = RunEvidence {
             before,
             command: config.command,
-            exit_code: 0,
+            exit_code,
         };
-        let (after, ()) = self.capture("After ETL", Some(&evidence), |_, _, _| Ok(()))?;
+        let message = if exit_code == 0 {
+            "After ETL".to_owned()
+        } else {
+            format!("After ETL (failed, exit {exit_code})")
+        };
+        let (after, ()) = self.capture(&message, Some(&evidence), |_, _, _| Ok(()))?;
         self.maintain_graph(after);
-        Ok(after)
+        Ok(RunOutcome {
+            before,
+            after,
+            exit_code,
+        })
     }
 
     pub(crate) fn head(&self) -> Result<Option<i64>> {
