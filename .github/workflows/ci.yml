@@ -26,6 +26,17 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --locked -- --test-threads=1
 
+  msrv:
+    name: MSRV (1.89.0)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.89.0 --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv-1.89.0
+      - run: cargo +1.89.0 check --all-targets --locked
+
   audit:
     name: Security audit
     runs-on: ubuntu-latest
