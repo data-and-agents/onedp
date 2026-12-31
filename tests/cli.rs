@@ -1857,3 +1857,25 @@ fn inferred_graph_rechecks_image_root_membership_and_repairs_damaged_parts() {
     graph(&root, &["index", "2", "--rebuild"]);
     assert_eq!(context, graph(&root, &["context", "2"]));
 }
+
+#[cfg(unix)]
+#[test]
+fn run_terminated_by_signal_records_and_returns_signal_exit_code() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init"]);
+    fs::write(
+        root.join("onedp.json"),
+        r#"{"command":["sh","-c","kill -TERM $$"]}"#,
+    )
+    .unwrap();
+
+    let output = invoke(&root, &["run"]);
+    assert_eq!(output.status.code(), Some(128 + 15));
+    let failed = lineage(&root, &["lineage", "2"]);
+    assert_eq!(
+        failed["snapshot"]["message"],
+        "After ETL (failed, exit 143)"
+    );
+    assert_eq!(failed["snapshot"]["run"]["before"], 1);
+    assert_eq!(failed["snapshot"]["run"]["exit_code"], 143);
+}
