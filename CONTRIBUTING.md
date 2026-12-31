@@ -21,7 +21,7 @@ cargo +stable test --locked -- --test-threads=1
 ```
 
 For CLI changes, install the CLI and follow the
-[snapshot walkthrough](README.md#save-compare-and-restore-snapshots).
+[snapshot walkthrough](README.md#read-the-evidence-and-recover-data).
 
 ## Sign off each commit
 
