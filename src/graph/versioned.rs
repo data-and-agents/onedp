@@ -126,7 +126,7 @@ impl PathIndex<'_> {
             .execute(params![
                 path,
                 version.digest,
-                version.size,
+                i64::try_from(version.size)?,
                 kind,
                 basename(path)
             ])?;
@@ -139,7 +139,7 @@ impl PathIndex<'_> {
             .query_row([path], |r| {
                 Ok(Version {
                     digest: r.get(0)?,
-                    size: r.get(1)?,
+                    size: crate::pipeline::sql_u64(r, 1)?,
                     executable: false,
                 })
             })
@@ -149,7 +149,7 @@ impl PathIndex<'_> {
         let mut stmt = self.0.prepare_cached(
             "SELECT path,digest,size,0 FROM graph_paths WHERE kind=?1 ORDER BY path LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![kind, limit], crate::pipeline::entry)?;
+        let rows = stmt.query_map(params![kind, i64::try_from(limit)?], crate::pipeline::entry)?;
         Ok(rows.collect::<rusqlite::Result<Files>>()?)
     }
     fn config(&self, indexer: &Indexer<'_>) -> Result<(Source, Vec<DatasetConfig>)> {
@@ -418,7 +418,7 @@ fn dataset_part(
     let mut touched = 0;
     while let Some(row) = rows.next()? {
         let path = row.get_ref(0)?.as_str()?;
-        let uses: usize = row.get(1)?;
+        let uses = usize::try_from(crate::pipeline::sql_u64(row, 1)?)?;
         if row.get::<_, bool>(2)? {
             unchanged = unchanged
                 .checked_sub(uses)
