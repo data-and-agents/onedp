@@ -16,7 +16,7 @@ use std::{
         process::ExitStatusExt,
     },
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -532,18 +532,19 @@ impl Pipeline {
         Ok((id, validated))
     }
 
-    pub(crate) fn run(&mut self) -> Result<RunOutcome> {
+    pub(crate) fn run(&mut self, child_stdout_to_stderr: bool) -> Result<RunOutcome> {
         let (before, config) = self.capture("Before ETL", None, read_config)?;
         self.maintain_graph(before);
         let mut args = config.command.iter();
         let program = args.next().expect("validated command");
-        let status = Command::new(program)
-            .args(args)
-            .current_dir(&self.root)
-            .status()
-            .map_err(|error| {
-                format!("could not run {program:?} after snapshot {before}: {error}")
-            })?;
+        let mut cmd = Command::new(program);
+        cmd.args(args).current_dir(&self.root);
+        if child_stdout_to_stderr {
+            cmd.stdout(Stdio::from(rustix::io::dup(io::stderr())?));
+        }
+        let status = cmd.status().map_err(|error| {
+            format!("could not run {program:?} after snapshot {before}: {error}")
+        })?;
         let exit_code = status
             .code()
             .or_else(|| status.signal().map(|sig| 128 + sig))

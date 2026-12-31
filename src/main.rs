@@ -1,6 +1,12 @@
 use clap::{Parser, Subcommand};
 use pipeline::{Pipeline, Version};
-use std::{env, path::PathBuf, process::ExitCode};
+use serde::Serialize;
+use std::{
+    env, fmt,
+    io::{self, Write},
+    path::PathBuf,
+    process::ExitCode,
+};
 
 mod graph;
 mod manifest;
@@ -10,9 +16,71 @@ mod tree;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+const JSON_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum ErrorKind {
+    Generic,
+    Usage,
+    Refused,
+}
+
+impl ErrorKind {
+    fn exit_code(self) -> u8 {
+        match self {
+            Self::Generic => 1,
+            Self::Usage => 2,
+            Self::Refused => 3,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Generic => "error",
+            Self::Usage => "usage",
+            Self::Refused => "refused",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct AppError {
+    pub kind: ErrorKind,
+    pub message: String,
+}
+
+#[allow(dead_code)]
+impl AppError {
+    pub(crate) fn usage(message: impl Into<String>) -> Self {
+        Self {
+            kind: ErrorKind::Usage,
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn refused(message: impl Into<String>) -> Self {
+        Self {
+            kind: ErrorKind::Refused,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for AppError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for AppError {}
+
 #[derive(Parser)]
 #[command(version, about = "Save, compare, and restore local pipeline snapshots")]
 struct Cli {
+    /// Emit machine-readable JSON on stdout.
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -82,16 +150,50 @@ struct Page {
     limit: Option<u32>,
 }
 
-fn execute(command: Command) -> Result<ExitCode> {
+#[derive(Serialize)]
+struct Envelope<T: Serialize> {
+    schema_version: u32,
+    #[serde(flatten)]
+    body: T,
+}
+
+#[derive(Serialize)]
+struct Change {
+    kind: &'static str,
+    path: String,
+    old: Option<Version>,
+    new: Option<Version>,
+}
+
+fn write_json(out: &mut impl Write, body: impl Serialize) -> Result<()> {
+    serde_json::to_writer(
+        &mut *out,
+        &Envelope {
+            schema_version: JSON_SCHEMA_VERSION,
+            body,
+        },
+    )?;
+    writeln!(out)?;
+    Ok(())
+}
+
+fn execute(command: Command, json: bool) -> Result<ExitCode> {
     let cwd = env::current_dir()?.canonicalize()?;
+    let mut out = io::stdout().lock();
+
     if let Command::Init { graph, no_graph } = command {
         let maintenance = if graph || no_graph { Some(graph) } else { None };
         Pipeline::init(&cwd, maintenance)?;
-        println!("Initialized {}", cwd.display());
+        if json {
+            write_json(&mut out, serde_json::json!({ "root": cwd }))?;
+        } else {
+            writeln!(out, "Initialized {}", cwd.display())?;
+        }
         return Ok(ExitCode::SUCCESS);
     }
 
     if let Command::Graph(command) = command {
+        drop(out);
         let pipeline = Pipeline::discover_read_only(&cwd)?;
         graph::execute(&pipeline, command)?;
         return Ok(ExitCode::SUCCESS);
@@ -99,55 +201,136 @@ fn execute(command: Command) -> Result<ExitCode> {
     let mut pipeline = Pipeline::discover(&cwd)?;
     match command {
         Command::Init { .. } | Command::Graph(_) => unreachable!(),
-        Command::Snapshot { message } => println!("{}", pipeline.snapshot(&message)?),
+        Command::Snapshot { message } => {
+            let id = pipeline.snapshot(&message)?;
+            if json {
+                write_json(&mut out, serde_json::json!({ "snapshot": id }))?;
+            } else {
+                writeln!(out, "{id}")?;
+            }
+        }
         Command::Status => {
             let head = pipeline.head()?;
-            match head {
-                Some(id) => println!("Snapshot {id}"),
-                None => println!("No snapshots"),
-            }
-            if pipeline.diff(head, None, "", None, |p, a, b| print_change(p, a, b, false))? == 0 {
-                println!("Working tree clean");
+            if json {
+                let mut changes = Vec::new();
+                pipeline.diff(head, None, "", None, |p, a, b| {
+                    changes.push(record_change(p, a, b));
+                })?;
+                write_json(
+                    &mut out,
+                    serde_json::json!({
+                        "head": head,
+                        "clean": changes.is_empty(),
+                        "changes": changes,
+                    }),
+                )?;
+            } else {
+                match head {
+                    Some(id) => writeln!(out, "Snapshot {id}")?,
+                    None => writeln!(out, "No snapshots")?,
+                }
+                let mut write_err = None;
+                let count = pipeline.diff(head, None, "", None, |p, a, b| {
+                    if write_err.is_none() {
+                        if let Err(err) = write_change(&mut out, p, a, b, false) {
+                            write_err = Some(err);
+                        }
+                    }
+                })?;
+                if let Some(err) = write_err {
+                    return Err(err.into());
+                }
+                if count == 0 {
+                    writeln!(out, "Working tree clean")?;
+                }
             }
         }
         Command::Log { limit } => {
-            for snapshot in pipeline.log(limit)? {
-                println!(
-                    "{}  {}  {}",
-                    snapshot.id, snapshot.created_at, snapshot.message
-                );
+            let snapshots = pipeline.log(limit)?;
+            if json {
+                write_json(&mut out, serde_json::json!({ "snapshots": snapshots }))?;
+            } else {
+                for snapshot in snapshots {
+                    writeln!(
+                        out,
+                        "{}  {}  {}",
+                        snapshot.id, snapshot.created_at, snapshot.message
+                    )?;
+                }
             }
         }
         Command::Diff { from, to, page } => {
-            pipeline.diff(
-                from.or(pipeline.head()?),
-                to,
-                &page.after,
-                page.limit,
-                |p, a, b| print_change(p, a, b, true),
-            )?;
+            let resolved_from = from.or(pipeline.head()?);
+            if json {
+                let mut changes = Vec::new();
+                pipeline.diff(resolved_from, to, &page.after, page.limit, |p, a, b| {
+                    changes.push(record_change(p, a, b));
+                })?;
+                write_json(
+                    &mut out,
+                    serde_json::json!({
+                        "from": resolved_from,
+                        "to": to,
+                        "changes": changes,
+                    }),
+                )?;
+            } else {
+                let mut write_err = None;
+                pipeline.diff(resolved_from, to, &page.after, page.limit, |p, a, b| {
+                    if write_err.is_none() {
+                        if let Err(err) = write_change(&mut out, p, a, b, true) {
+                            write_err = Some(err);
+                        }
+                    }
+                })?;
+                if let Some(err) = write_err {
+                    return Err(err.into());
+                }
+            }
         }
         Command::Restore { snapshot, path, to } => {
-            println!(
-                "{}",
-                pipeline
-                    .restore(snapshot, path.as_deref(), to.as_deref())?
-                    .display()
-            );
+            let id = pipeline.require_snapshot(snapshot)?;
+            let dest = pipeline.restore(Some(id), path.as_deref(), to.as_deref())?;
+            if json {
+                write_json(
+                    &mut out,
+                    serde_json::json!({
+                        "snapshot": id,
+                        "path": path,
+                        "destination": dest,
+                    }),
+                )?;
+            } else {
+                writeln!(out, "{}", dest.display())?;
+            }
         }
         Command::Lineage { snapshot, page } => {
-            pipeline.lineage(snapshot, &page.after, page.limit, std::io::stdout().lock())?
+            pipeline.lineage(snapshot, &page.after, page.limit, out)?
         }
         Command::Run => {
-            let outcome = pipeline.run()?;
+            let outcome = pipeline.run(json)?;
+            if json {
+                write_json(
+                    &mut out,
+                    serde_json::json!({
+                        "before": outcome.before,
+                        "after": outcome.after,
+                        "exit_code": outcome.exit_code,
+                        "ok": outcome.exit_code == 0,
+                    }),
+                )?;
+            } else if outcome.exit_code == 0 {
+                writeln!(out, "Snapshot {}", outcome.after)?;
+            } else {
+                let _ = writeln!(
+                    io::stderr(),
+                    "onedp: ETL failed with exit code {}; before snapshot {} and failed snapshot {} are available",
+                    outcome.exit_code, outcome.before, outcome.after
+                );
+            }
             if outcome.exit_code == 0 {
-                println!("Snapshot {}", outcome.after);
                 return Ok(ExitCode::SUCCESS);
             }
-            eprintln!(
-                "onedp: ETL failed with exit code {}; before snapshot {} and failed snapshot {} are available",
-                outcome.exit_code, outcome.before, outcome.after
-            );
             let code = u8::try_from(outcome.exit_code & 0xff).unwrap_or(1);
             return Ok(ExitCode::from(if code == 0 { 1 } else { code }));
         }
@@ -155,35 +338,107 @@ fn execute(command: Command) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn print_change(path: &str, old: Option<&Version>, new: Option<&Version>, details: bool) {
+fn record_change(path: &str, old: Option<&Version>, new: Option<&Version>) -> Change {
+    let kind = match (old, new) {
+        (None, Some(_)) => "added",
+        (Some(_), None) => "deleted",
+        _ => "modified",
+    };
+    Change {
+        kind,
+        path: path.to_owned(),
+        old: old.cloned(),
+        new: new.cloned(),
+    }
+}
+
+fn write_change(
+    out: &mut impl Write,
+    path: &str,
+    old: Option<&Version>,
+    new: Option<&Version>,
+    details: bool,
+) -> io::Result<()> {
     let kind = match (old, new) {
         (None, Some(_)) => 'A',
         (Some(_), None) => 'D',
         _ => 'M',
     };
-    print!("{kind}\t{path:?}");
+    write!(out, "{kind}	{path:?}")?;
     if details {
         for version in [old, new] {
             match version {
-                Some(file) => print!(
-                    "\t{} ({} bytes, {})",
+                Some(file) => write!(
+                    out,
+                    "	{} ({} bytes, {})",
                     file.digest,
                     file.size,
                     if file.executable { "+x" } else { "-x" },
-                ),
-                None => print!("\t-"),
+                )?,
+                None => write!(out, "	-")?,
             }
         }
     }
-    println!();
+    writeln!(out)
+}
+
+fn is_broken_pipe(error: &(dyn std::error::Error + 'static)) -> bool {
+    if let Some(io_err) = error.downcast_ref::<io::Error>() {
+        if io_err.kind() == io::ErrorKind::BrokenPipe {
+            return true;
+        }
+    }
+    if let Some(json_err) = error.downcast_ref::<serde_json::Error>() {
+        if json_err.io_error_kind() == Some(io::ErrorKind::BrokenPipe) {
+            return true;
+        }
+    }
+    error.source().is_some_and(is_broken_pipe)
 }
 
 fn main() -> ExitCode {
-    match execute(Cli::parse().command) {
+    let cli = Cli::parse();
+    let json = cli.json;
+    match execute(cli.command, json) {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("onedp: {error}");
-            ExitCode::FAILURE
+            if is_broken_pipe(error.as_ref()) {
+                return ExitCode::SUCCESS;
+            }
+            let (code, kind, message) = match error.downcast_ref::<AppError>() {
+                Some(app) => (
+                    app.kind.exit_code(),
+                    app.kind.as_str(),
+                    app.message.as_str(),
+                ),
+                None => (
+                    ErrorKind::Generic.exit_code(),
+                    ErrorKind::Generic.as_str(),
+                    "",
+                ),
+            };
+            let msg = if message.is_empty() {
+                error.to_string()
+            } else {
+                message.to_owned()
+            };
+            if json {
+                let _ = writeln!(
+                    io::stderr(),
+                    "{}",
+                    serde_json::json!({
+                        "schema_version": JSON_SCHEMA_VERSION,
+                        "error": {
+                            "code": code,
+                            "kind": kind,
+                            "message": msg,
+                        }
+                    })
+                );
+            } else {
+                let _ = writeln!(io::stderr(), "onedp: {msg}");
+            }
+            ExitCode::from(code)
         }
     }
 }
