@@ -3,7 +3,7 @@ name = "onedp"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-publish = false
+repository = "https://github.com/data-and-agents/onedp"
 readme = "README.md"
 include = [
     "/src/**",
@@ -15,6 +15,7 @@ include = [
     "/.github/ISSUE_TEMPLATE/**",
     "/.github/pull_request_template.md",
     "/README.md",
+    "/RELEASE-NOTES.md",
     "/CONTRIBUTING.md",
     "/CODE_OF_CONDUCT.md",
     "/GOVERNANCE.md",

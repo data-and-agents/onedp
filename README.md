@@ -6,11 +6,77 @@ Build data pipelines with agents. Version every meaningful change. Give future a
 - **`$onedp` agent skill** guides discovery, safe execution, validation, recovery, and handoff. [Set up the skill](#set-up-the-agent-skill).
 - **Reference pipeline** normalizes real crop biomass labels. [Run the GrassClover example](examples/grassclover/README.md).
 
-## Install from source
+## Install the CLI
+
+Run the following in a terminal after the
+[v0.1.0 GitHub release](https://github.com/data-and-agents/onedp/releases/tag/v0.1.0)
+is available. It downloads the archive and `SHA256SUMS` over HTTPS and
+checks the entry for your archive before extraction or installation.
+
+```sh
+(
+  set -eu
+  case "$(uname -s)/$(uname -m)" in
+    Darwin/arm64)
+      target=aarch64-apple-darwin
+      ;;
+    Linux/x86_64)
+      target=x86_64-unknown-linux-musl
+      ;;
+    *)
+      printf '%s\n' 'No v0.1.0 binary archive for this system. See Install from source.' >&2
+      exit 1
+      ;;
+  esac
+
+  release=https://github.com/data-and-agents/onedp/releases/download/v0.1.0
+  archive="onedp-v0.1.0-${target}.tar.gz"
+  download_dir=$(mktemp -d "${TMPDIR:-/tmp}/onedp.XXXXXX")
+  trap 'rm -rf -- "$download_dir"' 0
+  cd "$download_dir"
+  curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+    --output "$archive" "$release/$archive"
+  curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+    --output SHA256SUMS "$release/SHA256SUMS"
+
+  awk -v archive="$archive" '
+    NF == 2 && $2 == archive && length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/ {
+      print $1 "  " archive
+      matches++
+    }
+    END { if (matches != 1) exit 1 }
+  ' SHA256SUMS > archive.sha256 || {
+    printf 'Expected one checksum for %s in SHA256SUMS.\n' "$archive" >&2
+    exit 1
+  }
+  case "$target" in
+    aarch64-apple-darwin) shasum -a 256 -c archive.sha256 ;;
+    x86_64-unknown-linux-musl) sha256sum -c archive.sha256 ;;
+  esac
+
+  tar -xzf "$archive"
+  mkdir -p "$HOME/.local/bin"
+  install -m 755 onedp "$HOME/.local/bin/onedp"
+  "$HOME/.local/bin/onedp" --version
+)
+```
+
+Add `$HOME/.local/bin` to `PATH` in the shells where you use onedp.
+
+The Apple Silicon binary has an ad hoc signature and no Apple notarization.
+Gatekeeper can block a browser-downloaded copy that carries quarantine
+metadata. Use the terminal download above. If macOS still blocks execution,
+[build from source](#install-from-source).
+
+If v0.1.0 is available on crates.io, you can also use
+`cargo install onedp --version 0.1.0 --locked` with the build prerequisites
+below.
+
+### Install from source
 
 Use stable Rust and a C compiler for bundled SQLite. On macOS, install the
 Xcode Command Line Tools. On Debian or Ubuntu, install `build-essential`.
-From the source checkout, run:
+Run this command from the source checkout.
 
 ```sh
 cargo +stable install --locked --path .
@@ -24,14 +90,18 @@ CLI runs locally and supports offline workflows.
 
 ## Set up the agent skill
 
-From the same checkout, install the packaged Codex skill. If you already have
-a skill at the destination, review it before replacing it.
+Download `onedp-skill-v0.1.0.tar.gz` from the same GitHub release. Compare the
+digest against `SHA256SUMS` before extracting it. Review any existing skill
+at the destination before replacing it.
 
 ```sh
+tar -xzf onedp-skill-v0.1.0.tar.gz
 skill_dir="$HOME/.agents/skills/onedp"
 mkdir -p "$skill_dir"
-cp skills/onedp/SKILL.md "$skill_dir/SKILL.md"
+cp onedp/SKILL.md "$skill_dir/SKILL.md"
 ```
+
+From a source checkout, use `skills/onedp/SKILL.md` as the source file.
 
 Start a new session after installing the skill. In Codex, you can select it with `$onedp`.
 You can also ask in plain language.
