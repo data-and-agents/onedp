@@ -1910,3 +1910,43 @@ fn secret_gate_blocks_non_ignored_secrets_unless_explicitly_allowed() {
     .unwrap();
     assert_eq!(run(&root, &["snapshot", "-m", "included"]).trim(), "4");
 }
+
+#[test]
+fn git_exclude_is_read_from_linked_worktree_common_directory() {
+    let (scratch, root) = fixture();
+    let common = scratch.path().join("main.git");
+    let linked = common.join("worktrees/pipeline");
+    fs::create_dir_all(&linked).unwrap();
+    fs::create_dir_all(common.join("info")).unwrap();
+    fs::create_dir_all(linked.join("info")).unwrap();
+    fs::write(common.join("info/exclude"), "local-secret.csv\n").unwrap();
+    fs::write(linked.join("info/exclude"), "data.csv\n").unwrap();
+    fs::write(linked.join("commondir"), "../..\n").unwrap();
+    fs::write(root.join("local-secret.csv"), "private\n").unwrap();
+    fs::write(root.join("data.csv"), "id\n1\n").unwrap();
+
+    for (i, gitdir) in [linked.to_str().unwrap(), "../main.git/worktrees/pipeline"]
+        .iter()
+        .enumerate()
+    {
+        fs::write(root.join(".git"), format!("gitdir: {gitdir}\n")).unwrap();
+        if i == 0 {
+            run(&root, &["init"]);
+        }
+        let id = run(&root, &["snapshot"]);
+        let files = lineage(&root, &["lineage", id.trim()]);
+        let files = files["files"].as_object().unwrap();
+        assert!(!files.contains_key("local-secret.csv"));
+        assert!(files.contains_key("data.csv"));
+        assert!(run(&root, &["status"]).contains("Working tree clean"));
+    }
+
+    fs::remove_file(linked.join("commondir")).unwrap();
+    let id = run(&root, &["snapshot"]);
+    let separate = lineage(&root, &["lineage", id.trim()]);
+    assert!(separate["files"]["data.csv"].is_null());
+    assert!(separate["files"]["local-secret.csv"].is_object());
+
+    fs::write(root.join(".git"), "invalid\n").unwrap();
+    fail(&root, &["snapshot"], "invalid .git file");
+}

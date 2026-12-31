@@ -267,11 +267,47 @@ pub(crate) fn is_likely_secret(rel_path: &str) -> bool {
     )
 }
 
-fn load_git_exclude(root: &OwnedFd) -> Result<Option<Gitignore>> {
-    let git_dir = match openat(root, ".git", DIRECTORY, Mode::empty()) {
+fn git_metadata(dir: &OwnedFd, name: &str) -> Result<Option<String>> {
+    let fd = match openat(dir, name, REGULAR, Mode::empty()) {
         Ok(fd) => fd,
-        Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(None),
+        Err(Errno::NOENT) => return Ok(None),
         Err(error) => return Err(error.into()),
+    };
+    if FileType::from_raw_mode(fstat(&fd)?.st_mode) != FileType::RegularFile {
+        return Err(format!("git metadata {name:?} must be a regular file").into());
+    }
+    let mut text = String::new();
+    File::from(fd)
+        .take(MAX_IGNORE_FILE + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_IGNORE_FILE {
+        return Err(format!("git metadata {name:?} exceeds 1 MiB").into());
+    }
+    text.truncate(text.trim_end_matches(['\r', '\n']).len());
+    Ok(Some(text))
+}
+
+fn load_git_exclude(root: &OwnedFd) -> Result<Option<Gitignore>> {
+    let git_dir = if kind_at(root, Path::new(".git"))? == Some(FileType::RegularFile) {
+        let text = git_metadata(root, ".git")?.ok_or("missing .git file")?;
+        let target = text
+            .strip_prefix("gitdir: ")
+            .filter(|path| !path.is_empty())
+            .ok_or("invalid .git file: expected 'gitdir: <path>'")?;
+        let dir = openat(root, target, DIRECTORY, Mode::empty())?;
+        match git_metadata(&dir, "commondir")? {
+            Some(common) if !common.is_empty() => {
+                openat(&dir, common.as_str(), DIRECTORY, Mode::empty())?
+            }
+            Some(_) => return Err("invalid git commondir file".into()),
+            None => dir,
+        }
+    } else {
+        match openat(root, ".git", DIRECTORY, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
     };
     let info_dir = match openat(&git_dir, "info", DIRECTORY, Mode::empty()) {
         Ok(fd) => fd,
