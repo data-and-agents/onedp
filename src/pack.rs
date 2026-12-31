@@ -1,7 +1,7 @@
 //! Pack publication runs under the catalog's IMMEDIATE transaction. A durable intent
 //! names the one pack the next writer may need to remove after rollback.
-use crate::{tree, Result};
-use rusqlite::{params, Connection, DatabaseName};
+use crate::{pipeline::sql_u64, tree, Result};
+use rusqlite::{params, Connection, MAIN_DB};
 use rustix::fs::{linkat, openat, unlinkat, AtFlags, Mode, OFlags};
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
@@ -90,7 +90,7 @@ impl Writer {
         }
         db.execute(
             "INSERT INTO objects(digest,offset,size) VALUES(?1,?2,?3)",
-            params![digest, offset, size],
+            params![digest, i64::try_from(offset)?, i64::try_from(size)?],
         )?;
         self.has_objects = true;
         Ok(db.last_insert_rowid())
@@ -192,7 +192,7 @@ impl<'a> Payload<'a> {
             let (name, start, length): (String, u64, u64) = db.query_row(
                 "SELECT pack,offset,size FROM objects WHERE digest=?1",
                 [digest],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, sql_u64(r, 1)?, sql_u64(r, 2)?)),
             )?;
             let file = open_pack(&File::from(tree::directory(dir)?), &name)?;
             let file_size = file.metadata()?.len();
@@ -204,7 +204,7 @@ impl<'a> Payload<'a> {
             let (id, length): (i64, u64) = db.query_row(
                 "SELECT id,length(content) FROM objects WHERE digest=?1",
                 [digest],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, sql_u64(r, 1)?)),
             )?;
             if size != length {
                 return Err("stored contents failed verification".into());
@@ -228,7 +228,7 @@ impl<'a> Payload<'a> {
         }
         match self {
             Self::Legacy { db, id, .. } => db
-                .blob_open(DatabaseName::Main, "objects", "content", *id, true)?
+                .blob_open(MAIN_DB, "objects", "content", *id, true)?
                 .read_at_exact(bytes, offset)?,
             Self::Packed { file, start, .. } => file.read_exact_at(bytes, start + offset as u64)?,
         }
