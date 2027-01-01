@@ -5,6 +5,7 @@ mod profile;
 mod query;
 mod schema;
 mod trace;
+mod unique_json;
 mod versioned;
 
 use crate::{
@@ -312,7 +313,12 @@ pub(crate) fn execute(pipeline: &Pipeline, command: Command) -> Result<()> {
         }
         command => query::execute(pipeline, command)?,
     };
-    println!("{}", serde_json::to_string_pretty(&result)?);
+    use std::io::Write;
+    writeln!(
+        std::io::stdout().lock(),
+        "{}",
+        serde_json::to_string_pretty(&result)?
+    )?;
     Ok(())
 }
 

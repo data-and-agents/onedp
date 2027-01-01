@@ -112,7 +112,7 @@ fn summarize(path: &str, bytes: &[u8]) -> Option<Summary> {
         }
         records.next().is_some()
     } else {
-        let data: Value = serde_json::from_slice(bytes).ok()?;
+        let data: Value = super::unique_json::parse(bytes)?;
         let records = data.as_array()?;
         for record in records.iter().take(MAX_ROWS) {
             rows += 1;

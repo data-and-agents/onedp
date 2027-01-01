@@ -20,8 +20,8 @@ pub(crate) struct Selection {
     #[arg(long)]
     pointer: String,
     /// Print a compact report instead of graph JSON.
-    #[arg(long, conflicts_with = "json")]
-    human: bool,
+    #[arg(long)]
+    pub(crate) human: bool,
 }
 
 #[derive(Serialize)]
@@ -73,7 +73,7 @@ impl Selection {
             return Ok((None, Some("byte_limit")));
         }
         let bytes = pipeline.evidence_bytes(v)?;
-        let Ok(document) = serde_json::from_slice::<Value>(&bytes) else {
+        let Some(document) = super::unique_json::parse(&bytes) else {
             return Ok((None, Some("invalid_json")));
         };
         Ok(
@@ -133,9 +133,14 @@ impl Selection {
         }
         if self.pointer.len() > 512
             || !self.pointer.starts_with('/')
+            || self
+                .pointer
+                .split('~')
+                .skip(1)
+                .any(|part| !part.starts_with(['0', '1']))
             || self.pointer.chars().any(char::is_control)
         {
-            return Err("expected a JSON pointer starting with / up to 512 bytes".into());
+            return Err("expected a JSON pointer starting with / up to 512 bytes with only ~0 and ~1 escapes".into());
         }
         let baseline = self.run(pipeline, self.from)?;
         let current = self.run(pipeline, self.to)?;
@@ -146,13 +151,17 @@ impl Selection {
             .zip(baseline.value())
             .map(|(b, a)| b - a)
             .filter(|x| x.is_finite());
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
         if self.human {
-            println!(
+            writeln!(
+                out,
                 "Metric {}{} | dataset {} | code {}",
                 self.metric, self.pointer, self.dataset, self.code
-            );
+            )?;
             for run in [&baseline, &current] {
-                println!(
+                writeln!(
+                    out,
                     "Run {} -> {} | exit {} | metric {} | metric file changed {} | declared {}",
                     run.before,
                     run.after,
@@ -161,22 +170,24 @@ impl Selection {
                         .map_or_else(|| "unknown".to_owned(), |n| n.to_string()),
                     run.metric_file_changed,
                     serde_json::to_string(&run.declared)?
-                );
+                )?;
             }
-            println!(
+            writeln!(
+                out,
                 "Metric delta {} | pre-run code changed {} | row delta {}",
                 json!(metric_delta),
                 code_changed,
                 profiles["delta"]["rows"]
-            );
-            println!("{LIMITS}");
+            )?;
+            writeln!(out, "{LIMITS}")?;
         } else {
-            println!(
+            writeln!(
+                out,
                 "{}",
                 serde_json::to_string_pretty(
                     &json!({"baseline":baseline,"current":current,"code_changed":code_changed,"metric_delta":metric_delta,"profiles":profiles,"limits":LIMITS})
                 )?
-            );
+            )?;
         }
         Ok(())
     }

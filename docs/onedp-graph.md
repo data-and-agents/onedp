@@ -37,7 +37,9 @@ A failed run can leave an old score in place. A changed file can retain the
 same score. The delta compares saved observations even after failure.
 Missing files have no version. Missing, invalid, nonnumeric or oversized
 metrics yield a null delta. Select a numeric field with a slash-prefixed JSON
-pointer. Each metric file is limited to 256 KiB. Numbers use floating point.
+pointer. Escape a literal tilde as `~0` and a slash as `~1`. Duplicate keys
+anywhere in a JSON document make that metric or profile unknown.
+Each metric file is limited to 256 KiB. Numbers use floating point.
 
 The selected paths express the caller's hypothesis. The trace cannot establish
 which files a process read or wrote, or what caused a change. Agent and intent
