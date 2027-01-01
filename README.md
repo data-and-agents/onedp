@@ -138,6 +138,8 @@ onedp restore 1 --path biomass.csv --to ../biomass-before.csv
 - `restore` requires a fresh path outside any initialized pipeline. The parent directory must exist. Omit `--path` and supply a fresh directory to recover the full tree. Restore verifies bytes and preserves the owner executable bit.
 - Discovery samples CSV and JSON schemas and reads Parquet schema metadata. Indexed queries report dataset coverage, relationships, and source evidence. Check coverage and truncation before drawing conclusions. See [dataset evidence](docs/onedp-graph.md) and [integrations](docs/onedp-interoperability.md).
 
+Use [graph profile and trace](docs/onedp-graph.md#trace-a-metric-shift) to compare saved rows, inferred schemas and numeric metrics across runs. Add `--agent` and `--intent` to `onedp run` to record optional declarations in local history.
+
 ## Troubleshoot a run
 
 - **Unknown pipeline or unexpected history.** Check your working directory and the nearest `.onedp`. Use a dedicated directory for each pipeline.

@@ -141,6 +141,8 @@ enum Command {
     Graph(graph::Command),
     /// Run the command in onedp.json with your permissions.
     Run {
+        #[command(flatten)]
+        declaration: pipeline::Declaration,
         /// Allow snapshotting files that match the built-in secret deny list.
         #[arg(long)]
         allow_secret: bool,
@@ -200,6 +202,9 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
     }
 
     if let Command::Graph(command) = command {
+        if json && matches!(&command,graph::Command::Trace(selection) if selection.human) {
+            return Err(AppError::usage("--human cannot be used with --json").into());
+        }
         drop(out);
         let pipeline = Pipeline::discover_read_only(&cwd)?;
         graph::execute(&pipeline, command)?;
@@ -317,8 +322,11 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
         Command::Lineage { snapshot, page } => {
             pipeline.lineage(snapshot, &page.after, page.limit, out)?
         }
-        Command::Run { allow_secret } => {
-            let outcome = pipeline.run(json, allow_secret)?;
+        Command::Run {
+            allow_secret,
+            declaration,
+        } => {
+            let outcome = pipeline.run(json, allow_secret, declaration)?;
             if json {
                 write_json(
                     &mut out,

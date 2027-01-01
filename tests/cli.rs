@@ -1930,11 +1930,15 @@ fn broken_pipe_exits_quietly_without_panicking() {
     fs::write(root.join("data.csv"), "id\n1\n").unwrap();
     run(&root, &["snapshot", "-m", "v1"]);
 
+    assert_closed_pipe(&root, &["status"]);
+}
+
+fn assert_closed_pipe(root: &Path, args: &[&str]) {
     let (read_end, write_end) = std::io::pipe().unwrap();
     drop(read_end);
     let output = Command::new(env!("CARGO_BIN_EXE_onedp"))
-        .current_dir(&root)
-        .arg("status")
+        .current_dir(root)
+        .args(args)
         .stdout(std::process::Stdio::from(write_end))
         .stderr(std::process::Stdio::piped())
         .output()
@@ -2138,4 +2142,303 @@ fn secret_refusal_returns_policy_exit_code() {
     assert_eq!(error["error"]["code"], 3);
     assert_eq!(error["error"]["kind"], "refused");
     assert_eq!(invoke(&root, &["snapshot"]).status.code(), Some(3));
+}
+
+#[test]
+fn profile_saved_versions_only() {
+    for legacy in [false, true] {
+        let (_scratch, root) = fixture();
+        if legacy {
+            init_v2(&root)
+        } else {
+            run(&root, &["init"]);
+        }
+        let file = root.join("data.csv");
+        for data in ["x,label\n1,private-value\n3,b\n", "x,y\n4,\n", "malformed"] {
+            fs::write(&file, data).unwrap();
+            run(&root, &["snapshot", "-m", "data"]);
+        }
+        let report = lineage(&root, &["graph", "profile", "2", "data.csv", "--from", "1"]);
+        assert_eq!(report["delta"]["rows"], -1);
+        assert_eq!(report["delta"]["columns"]["x"]["mean"], 2.0);
+        assert_eq!(report["delta"]["columns"]["label"]["schema"], "removed");
+        assert_eq!(report["current"]["columns"]["y"]["missing"], 1);
+        assert!(!report.to_string().contains("private-value"));
+        assert_eq!(
+            lineage(&root, &["graph", "profile", "3", "data.csv"])["current"]["coverage"],
+            "unknown"
+        );
+        assert_eq!(
+            lineage(&root, &["graph", "profile", "1", "absent.csv"])["current"]["reason"],
+            "missing"
+        );
+    }
+}
+
+#[test]
+fn profile_bounds_and_sparse_records() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init"]);
+    fs::write(root.join("data.json"), r#"[{"x":1},{"y":true},{"x":null}]"#).unwrap();
+    fs::write(root.join("large.csv"), "x\n".repeat(10002)).unwrap();
+    fs::write(root.join("oversize.csv"), vec![b'a'; (2 << 20) + 1]).unwrap();
+    run(&root, &["snapshot", "-m", "data"]);
+    let report = lineage(&root, &["graph", "profile", "1", "data.json"]);
+    assert_eq!(report["current"]["columns"]["y"]["missing"], 2);
+    assert_eq!(report["current"]["columns"]["x"]["missing"], 2);
+    let sample = lineage(
+        &root,
+        &["graph", "profile", "1", "large.csv", "--from", "1"],
+    );
+    assert_eq!(sample["current"]["coverage"], "partial");
+    assert_eq!(sample["current"]["sampled_rows"], 10000);
+    assert!(sample["delta"].is_null());
+    assert_eq!(
+        lineage(&root, &["graph", "profile", "1", "oversize.csv"])["current"]["reason"],
+        "byte_limit"
+    );
+    fail(&root, &["graph", "profile", "1", ".env"], "sensitive");
+}
+
+#[test]
+fn declarations_belong_only_to_the_selected_run() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init"]);
+    fs::write(
+        root.join("onedp.json"),
+        r#"{"command":["sh","-c","exit 7"]}"#,
+    )
+    .unwrap();
+    fail(&root, &["run", "--intent", "  "], "declaration");
+    fail(&root, &["run", "--agent", &"a".repeat(129)], "declaration");
+    let failed = invoke(
+        &root,
+        &["run", "--agent", "analyst", "--intent", "check changes"],
+    );
+    assert_eq!(failed.status.code(), Some(7));
+    assert_eq!(invoke(&root, &["run"]).status.code(), Some(7));
+    let history = lineage(&root, &["--json", "log"]);
+    let snapshots = history["snapshots"].as_array().unwrap();
+    assert_eq!(snapshots.len(), 4);
+    assert!(snapshots[0]["run"].get("declared").is_none());
+    assert_eq!(
+        snapshots[2]["run"]["declared"],
+        serde_json::json!({"agent":"analyst","intent":"check changes"})
+    );
+}
+
+#[test]
+fn trace_distinguishes_observations_from_declarations() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init"]);
+    fs::write(root.join("data.csv"), "x\n1\n").unwrap();
+    fs::write(root.join("other.json"), r#"{"secret":"unrelated"}"#).unwrap();
+    fs::write(
+        root.join("onedp.json"),
+        r#"{"command":["sh","job.sh","private-argument"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("job.sh"),
+        "echo '{\"score\":3,\"private\":\"omit-this\"}' > metrics.json",
+    )
+    .unwrap();
+    run(&root, &["run", "--intent", "baseline"]);
+    fs::write(
+        root.join("job.sh"),
+        "echo '{\"score\":1}' > metrics.json; exit 4",
+    )
+    .unwrap();
+    assert_eq!(invoke(&root, &["run"]).status.code(), Some(4));
+    let args = [
+        "graph",
+        "trace",
+        "2",
+        "4",
+        "--dataset",
+        "data.csv",
+        "--code",
+        "job.sh",
+        "--metric",
+        "metrics.json",
+        "--pointer",
+        "/score",
+    ];
+    let report = lineage(&root, &args);
+    assert_eq!(report["metric_delta"], -2.0);
+    assert_eq!(report["code_changed"], true);
+    assert_eq!(report["current"]["exit_code"], 4);
+    assert_eq!(report["baseline"]["declared"]["intent"], "baseline");
+    assert!(report["current"]["declared"].is_null());
+    assert!(report["current"]["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["kind"] == "metric" && e["snapshot"] == 4));
+    for hidden in ["omit-this", "unrelated", "private-argument", "other.json"] {
+        assert!(!report.to_string().contains(hidden))
+    }
+    let human = run(&root, &[&args[..], &["--human"]].concat());
+    assert!(human.contains("exit 4") && human.contains("baseline"));
+    let mut bad = args;
+    bad[2] = "1";
+    fail(&root, &bad, "after snapshot");
+    bad = args;
+    bad[11] = "/unknown";
+    assert!(lineage(&root, &bad)["metric_delta"].is_null());
+}
+
+#[test]
+fn trace_reports_stale_and_unavailable_metrics() {
+    let (_scratch, root) = fixture();
+    init_v2(&root);
+    fs::write(
+        root.join("onedp.json"),
+        r#"{"command":["sh","-c","exit 1"]}"#,
+    )
+    .unwrap();
+    fs::write(root.join("data.json"), "[]").unwrap();
+    let trace = |to: &str| {
+        lineage(
+            &root,
+            &[
+                "--json",
+                "graph",
+                "trace",
+                "2",
+                to,
+                "--dataset",
+                "data.json",
+                "--code",
+                "onedp.json",
+                "--metric",
+                "score.json",
+                "--pointer",
+                "/value",
+            ],
+        )
+    };
+    for (i, data) in [
+        r#"{"value":7}"#.to_owned(),
+        "invalid".into(),
+        " ".repeat(262145),
+    ]
+    .iter()
+    .enumerate()
+    {
+        fs::write(root.join("score.json"), data).unwrap();
+        assert_eq!(invoke(&root, &["run"]).status.code(), Some(1));
+        let report = trace(&((i + 1) * 2).to_string());
+        assert_eq!(report["current"]["metric_file_changed"], false);
+        if i > 0 {
+            assert!(report["metric_delta"].is_null());
+            let edges = report["current"]["edges"].as_array().unwrap();
+            let metric = edges.iter().find(|edge| edge["kind"] == "metric").unwrap();
+            assert_eq!(
+                metric["unknown_reason"],
+                if i == 1 { "invalid_json" } else { "byte_limit" }
+            );
+        }
+    }
+}
+
+const TRACE_ARGS: &[&str] = &[
+    "graph",
+    "trace",
+    "2",
+    "4",
+    "--code",
+    "onedp.json",
+    "--dataset",
+    "data.json",
+    "--metric",
+    "m.json",
+    "--pointer",
+    "/score",
+];
+
+fn trace_fixture() -> (TempDir, PathBuf) {
+    let (scratch, root) = fixture();
+    run(&root, &["init"]);
+    fs::write(root.join("onedp.json"), r#"{"command":["true"]}"#).unwrap();
+    fs::write(
+        root.join("m.json"),
+        r#"{"score":1,"nested":{"score":1},"~a/b":1}"#,
+    )
+    .unwrap();
+    fs::write(root.join("data.json"), r#"[{"x":1}]"#).unwrap();
+    run(&root, &["run"]);
+    run(&root, &["run"]);
+    (scratch, root)
+}
+
+#[test]
+fn trace_output_flags_conflict_in_either_order() {
+    let (_scratch, root) = trace_fixture();
+    for args in [
+        [&["--json"], TRACE_ARGS, &["--human"]].concat(),
+        [TRACE_ARGS, &["--human", "--json"]].concat(),
+    ] {
+        let output = invoke(&root, &args);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["error"]["kind"], "usage");
+    }
+}
+
+#[test]
+fn profile_closed_pipe() {
+    let (_scratch, root) = trace_fixture();
+    assert_closed_pipe(&root, &["graph", "profile", "4", "data.json"]);
+}
+
+#[test]
+fn trace_closed_pipe() {
+    let (_scratch, root) = trace_fixture();
+    assert_closed_pipe(&root, TRACE_ARGS);
+    assert_closed_pipe(&root, &[TRACE_ARGS, &["--human"]].concat());
+}
+
+#[test]
+fn trace_pointer_escapes() {
+    let (_scratch, root) = trace_fixture();
+    let mut args = TRACE_ARGS.to_vec();
+    for pointer in ["/~2", "/abc~"] {
+        args[11] = pointer;
+        fail(&root, &args, "pointer");
+    }
+    args[11] = "/~0a~1b";
+    assert_eq!(lineage(&root, &args)["metric_delta"], 0.0);
+}
+
+#[test]
+fn duplicate_keys_invalidate_only_the_affected_observation() {
+    let (_scratch, root) = trace_fixture();
+    for (id, metric, pointer, data) in [
+        (
+            "6",
+            r#"{"score":1,"score":8}"#,
+            "/score",
+            r#"[{"x":1,"x":9}]"#,
+        ),
+        (
+            "8",
+            r#"{"nested":{"score":1,"\u0073core":8}}"#,
+            "/nested/score",
+            r#"[{"x":[{"a":1,"a":2}]}]"#,
+        ),
+    ] {
+        fs::write(root.join("m.json"), metric).unwrap();
+        fs::write(root.join("data.json"), data).unwrap();
+        run(&root, &["run"]);
+        let mut args = TRACE_ARGS.to_vec();
+        args[3] = id;
+        args[11] = pointer;
+        let report = lineage(&root, &args);
+        assert!(report["metric_delta"].is_null());
+        assert_eq!(report["profiles"]["current"]["coverage"], "unknown");
+        assert_eq!(report["profiles"]["baseline"]["coverage"], "complete");
+        assert!(report["profiles"]["delta"].is_null());
+    }
 }

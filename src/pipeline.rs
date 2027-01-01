@@ -137,14 +137,44 @@ pub(crate) struct Snapshot {
     parent: Option<i64>,
     pub created_at: u64,
     pub message: String,
-    run: Option<RunEvidence>,
+    pub run: Option<RunEvidence>,
 }
 
 #[derive(Serialize, Deserialize)]
-struct RunEvidence {
-    before: i64,
+pub(crate) struct RunEvidence {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declared: Option<Declaration>,
+    pub before: i64,
     command: Vec<String>,
-    exit_code: i32,
+    pub exit_code: i32,
+}
+
+#[derive(Serialize, Deserialize, clap::Args)]
+pub(crate) struct Declaration {
+    /// Self-reported actor for this run only (128 bytes). Saved in history.
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent: Option<String>,
+    /// Public task summary for this run (1024 bytes). Never include secrets.
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    intent: Option<String>,
+}
+
+impl Declaration {
+    fn checked(self) -> Result<Option<Self>> {
+        for (value, limit) in [(&self.agent, 128), (&self.intent, 1024)] {
+            if value.as_ref().is_some_and(|s| {
+                s.trim().is_empty() || s.len() > limit || s.chars().any(char::is_control)
+            }) {
+                return Err(format!(
+                    "run declaration must be nonblank, single-line and at most {limit} bytes"
+                )
+                .into());
+            }
+        }
+        Ok((self.agent.is_some() || self.intent.is_some()).then_some(self))
+    }
 }
 
 pub(crate) struct RunOutcome {
@@ -320,6 +350,11 @@ impl Pipeline {
 
     pub(crate) fn graph_path(&self) -> PathBuf {
         self.root.join(tree::STATE).join("graph.sqlite3")
+    }
+
+    pub(crate) fn saved_version(&self, snapshot: i64, path: &str) -> Result<Option<Version>> {
+        check_snapshot(&self.db, snapshot)?;
+        lookup(&self.db, self.merkle, snapshot, path)
     }
 
     pub(crate) fn snapshot_files(&self, snapshot: i64) -> Result<Files> {
@@ -554,7 +589,9 @@ impl Pipeline {
         &mut self,
         child_stdout_to_stderr: bool,
         allow_secret: bool,
+        declaration: Declaration,
     ) -> Result<RunOutcome> {
+        let declared = declaration.checked()?;
         let (before, config) = self.capture("Before ETL", None, allow_secret, read_config)?;
         self.maintain_graph(before);
         let mut args = config.command.iter();
@@ -572,6 +609,7 @@ impl Pipeline {
             .or_else(|| status.signal().map(|sig| 128 + sig))
             .unwrap_or(1);
         let evidence = RunEvidence {
+            declared,
             before,
             command: config.command,
             exit_code,
@@ -691,6 +729,17 @@ impl Pipeline {
         Ok(records)
     }
 
+    pub(crate) fn record(&self, id: i64) -> Result<Snapshot> {
+        let mut query = self
+            .db
+            .prepare("SELECT id, parent, created_at, message, run FROM snapshots WHERE id = ?1")?;
+        let mut rows = query.query([id])?;
+        snapshot(
+            rows.next()?
+                .ok_or_else(|| format!("unknown snapshot {id}"))?,
+        )
+    }
+
     pub(crate) fn lineage(
         &self,
         id: Option<i64>,
@@ -699,16 +748,7 @@ impl Pipeline {
         mut out: impl Write,
     ) -> Result<()> {
         let id = self.require_snapshot(id)?;
-        let record = {
-            let mut query = self.db.prepare(
-                "SELECT id, parent, created_at, message, run FROM snapshots WHERE id = ?1",
-            )?;
-            let mut rows = query.query([id])?;
-            snapshot(
-                rows.next()?
-                    .ok_or_else(|| format!("unknown snapshot {id}"))?,
-            )?
-        };
+        let record = self.record(id)?;
         write!(out, "{{\"schema_version\":{FORMAT},\"snapshot\":")?;
         serde_json::to_writer_pretty(&mut out, &record)?;
         write!(out, ",\"files\":{{")?;
