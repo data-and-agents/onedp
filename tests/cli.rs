@@ -1930,11 +1930,15 @@ fn broken_pipe_exits_quietly_without_panicking() {
     fs::write(root.join("data.csv"), "id\n1\n").unwrap();
     run(&root, &["snapshot", "-m", "v1"]);
 
+    assert_closed_pipe(&root, &["status"]);
+}
+
+fn assert_closed_pipe(root: &Path, args: &[&str]) {
     let (read_end, write_end) = std::io::pipe().unwrap();
     drop(read_end);
     let output = Command::new(env!("CARGO_BIN_EXE_onedp"))
-        .current_dir(&root)
-        .arg("status")
+        .current_dir(root)
+        .args(args)
         .stdout(std::process::Stdio::from(write_end))
         .stderr(std::process::Stdio::piped())
         .output()
@@ -2335,5 +2339,106 @@ fn trace_reports_stale_and_unavailable_metrics() {
                 if i == 1 { "invalid_json" } else { "byte_limit" }
             );
         }
+    }
+}
+
+const TRACE_ARGS: &[&str] = &[
+    "graph",
+    "trace",
+    "2",
+    "4",
+    "--code",
+    "onedp.json",
+    "--dataset",
+    "data.json",
+    "--metric",
+    "m.json",
+    "--pointer",
+    "/score",
+];
+
+fn trace_fixture() -> (TempDir, PathBuf) {
+    let (scratch, root) = fixture();
+    run(&root, &["init"]);
+    fs::write(root.join("onedp.json"), r#"{"command":["true"]}"#).unwrap();
+    fs::write(
+        root.join("m.json"),
+        r#"{"score":1,"nested":{"score":1},"~a/b":1}"#,
+    )
+    .unwrap();
+    fs::write(root.join("data.json"), r#"[{"x":1}]"#).unwrap();
+    run(&root, &["run"]);
+    run(&root, &["run"]);
+    (scratch, root)
+}
+
+#[test]
+fn trace_output_flags_conflict_in_either_order() {
+    let (_scratch, root) = trace_fixture();
+    for args in [
+        [&["--json"], TRACE_ARGS, &["--human"]].concat(),
+        [TRACE_ARGS, &["--human", "--json"]].concat(),
+    ] {
+        let output = invoke(&root, &args);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["error"]["kind"], "usage");
+    }
+}
+
+#[test]
+fn profile_closed_pipe() {
+    let (_scratch, root) = trace_fixture();
+    assert_closed_pipe(&root, &["graph", "profile", "4", "data.json"]);
+}
+
+#[test]
+fn trace_closed_pipe() {
+    let (_scratch, root) = trace_fixture();
+    assert_closed_pipe(&root, TRACE_ARGS);
+    assert_closed_pipe(&root, &[TRACE_ARGS, &["--human"]].concat());
+}
+
+#[test]
+fn trace_pointer_escapes() {
+    let (_scratch, root) = trace_fixture();
+    let mut args = TRACE_ARGS.to_vec();
+    for pointer in ["/~2", "/abc~"] {
+        args[11] = pointer;
+        fail(&root, &args, "pointer");
+    }
+    args[11] = "/~0a~1b";
+    assert_eq!(lineage(&root, &args)["metric_delta"], 0.0);
+}
+
+#[test]
+fn duplicate_keys_invalidate_only_the_affected_observation() {
+    let (_scratch, root) = trace_fixture();
+    for (id, metric, pointer, data) in [
+        (
+            "6",
+            r#"{"score":1,"score":8}"#,
+            "/score",
+            r#"[{"x":1,"x":9}]"#,
+        ),
+        (
+            "8",
+            r#"{"nested":{"score":1,"\u0073core":8}}"#,
+            "/nested/score",
+            r#"[{"x":[{"a":1,"a":2}]}]"#,
+        ),
+    ] {
+        fs::write(root.join("m.json"), metric).unwrap();
+        fs::write(root.join("data.json"), data).unwrap();
+        run(&root, &["run"]);
+        let mut args = TRACE_ARGS.to_vec();
+        args[3] = id;
+        args[11] = pointer;
+        let report = lineage(&root, &args);
+        assert!(report["metric_delta"].is_null());
+        assert_eq!(report["profiles"]["current"]["coverage"], "unknown");
+        assert_eq!(report["profiles"]["baseline"]["coverage"], "complete");
+        assert!(report["profiles"]["delta"].is_null());
     }
 }
