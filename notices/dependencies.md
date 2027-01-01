@@ -45,12 +45,12 @@ The lockfile supplies the registry source and checksum for each listed version.
 | fdeflate | 0.3.7 | `MIT OR Apache-2.0` | [Source](https://github.com/image-rs/fdeflate) |
 | find-msvc-tools | 0.1.18 | `MIT OR Apache-2.0` | [Source](https://github.com/rust-lang/cc-rs) |
 | flate2 | 1.2.0 | `MIT OR Apache-2.0` | [Source](https://github.com/rust-lang/flate2-rs) |
+| foldhash | 0.2.0 | `Zlib` | [Source](https://github.com/orlp/foldhash) |
 | generic-array | 0.14.7 | `MIT` | [Source](https://github.com/fizyk20/generic-array.git) |
 | getrandom | 0.4.4 | `MIT OR Apache-2.0` | [Source](https://github.com/rust-random/getrandom) |
 | half | 2.7.1 | `MIT OR Apache-2.0` | [Source](https://github.com/VoidStarKat/half-rs) |
-| hashbrown | 0.14.5 | `MIT OR Apache-2.0` | [Source](https://github.com/rust-lang/hashbrown) |
 | hashbrown | 0.17.2 | `MIT OR Apache-2.0` | [Source](https://github.com/rust-lang/hashbrown) |
-| hashlink | 0.9.1 | `MIT OR Apache-2.0` | [Source](https://github.com/kyren/hashlink) |
+| hashlink | 0.12.3 | `MIT OR Apache-2.0` | [Source](https://github.com/djc/hashlink) |
 | heck | 0.5.0 | `MIT OR Apache-2.0` | [Source](https://github.com/withoutboats/heck) |
 | hex | 0.4.3 | `MIT OR Apache-2.0` | [Source](https://github.com/KokaKiwi/rust-hex) |
 | image | 0.25.10 | `MIT OR Apache-2.0` | [Source](https://github.com/image-rs/image) |
@@ -60,7 +60,7 @@ The lockfile supplies the registry source and checksum for each listed version.
 | js-sys | 0.3.108 | `MIT OR Apache-2.0` | [Source](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys) |
 | libc | 0.2.192 | `MIT OR Apache-2.0` | [Source](https://github.com/rust-lang/libc) |
 | libm | 0.2.16 | `MIT` | [Source](https://github.com/rust-lang/compiler-builtins) |
-| libsqlite3-sys | 0.30.1 | `MIT` | [Source](https://github.com/rusqlite/rusqlite) |
+| libsqlite3-sys | 0.39.1 | `MIT` | [Source](https://github.com/rusqlite/rusqlite) |
 | linux-raw-sys | 0.12.1 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | [Source](https://github.com/sunfishcode/linux-raw-sys) |
 | memchr | 2.8.4 | `Unlicense OR MIT` | [Source](https://github.com/BurntSushi/memchr) |
 | miniz_oxide | 0.8.9 | `MIT OR Zlib OR Apache-2.0` | [Source](https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide) |
@@ -81,7 +81,8 @@ The lockfile supplies the registry source and checksum for each listed version.
 | pxfm | 0.2.5 | `BSD-3-Clause OR Apache-2.0` | [Source](https://github.com/awxkee/pxfm) |
 | quote | 1.0.47 | `MIT OR Apache-2.0` | [Source](https://github.com/dtolnay/quote) |
 | r-efi | 7.2.0 | `MIT OR Apache-2.0 OR LGPL-2.1-or-later` | [Source](https://github.com/r-efi/r-efi) |
-| rusqlite | 0.32.1 | `MIT` | [Source](https://github.com/rusqlite/rusqlite) |
+| rsqlite-vfs | 0.2.0 | `MIT` | [Source](https://github.com/Spxg/sqlite-wasm-rs) |
+| rusqlite | 0.41.1 | `MIT` | [Source](https://github.com/rusqlite/rusqlite) |
 | rustix | 1.1.7 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | [Source](https://github.com/bytecodealliance/rustix) |
 | rustversion | 1.0.23 | `MIT OR Apache-2.0` | [Source](https://github.com/dtolnay/rustversion) |
 | ryu | 1.0.23 | `Apache-2.0 OR BSL-1.0` | [Source](https://github.com/dtolnay/ryu) |
@@ -95,14 +96,17 @@ The lockfile supplies the registry source and checksum for each listed version.
 | simd-adler32 | 0.3.10 | `MIT` | [Source](https://github.com/mcountryman/simd-adler32) |
 | sirocco | 0.4.3 | `MIT OR Apache-2.0` | [Source](https://github.com/srijs/sirocco) |
 | smallvec | 1.16.7 | `MIT OR Apache-2.0` | [Source](https://github.com/smallvec/smallvec) |
+| sqlite-wasm-rs | 0.6.3 | `MIT` | [Source](https://github.com/Spxg/sqlite-wasm-rs) |
 | strsim | 0.11.1 | `MIT` | [Source](https://github.com/rapidfuzz/strsim-rs) |
 | syn | 2.0.119 | `MIT OR Apache-2.0` | [Source](https://github.com/dtolnay/syn) |
 | syn | 3.0.10 | `MIT OR Apache-2.0` | [Source](https://github.com/dtolnay/syn) |
 | tempfile | 3.27.0 | `MIT OR Apache-2.0` | [Source](https://github.com/Stebalien/tempfile) |
+| thiserror | 2.0.28 | `MIT OR Apache-2.0` | [Source](https://github.com/dtolnay/thiserror) |
+| thiserror-impl | 2.0.28 | `MIT OR Apache-2.0` | [Source](https://github.com/dtolnay/thiserror) |
 | time | 0.3.55 | `MIT OR Apache-2.0` | [Source](https://github.com/time-rs/time) |
 | time-core | 0.1.9 | `MIT OR Apache-2.0` | [Source](https://github.com/time-rs/time) |
 | time-macros | 0.2.32 | `MIT OR Apache-2.0` | [Source](https://github.com/time-rs/time) |
-| tiny-keccak | 2.0.2 | `CC0-1.0` | [Source](https://crates.io/crates/tiny-keccak/2.0.2) |
+| tiny-keccak | 2.0.2 | `CC0-1.0` | [Source](https://github.com/debris/tiny-keccak) |
 | tokio | 1.55.0 | `MIT` | [Source](https://github.com/tokio-rs/tokio) |
 | twox-hash | 2.1.5 | `MIT` | [Source](https://github.com/shepmaster/twox-hash) |
 | typenum | 1.20.1 | `MIT OR Apache-2.0` | [Source](https://github.com/paholg/typenum) |
@@ -115,10 +119,10 @@ The lockfile supplies the registry source and checksum for each listed version.
 | wasm-bindgen-macro | 0.2.131 | `MIT OR Apache-2.0` | [Source](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/macro) |
 | wasm-bindgen-macro-support | 0.2.131 | `MIT OR Apache-2.0` | [Source](https://github.com/wasm-bindgen/wasm-bindgen/tree/main/crates/macro-support) |
 | wasm-bindgen-shared | 0.2.131 | `MIT OR Apache-2.0` | [Source](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/shared) |
-| windows-link | 0.2.1 | `MIT OR Apache-2.0` | [Source](https://github.com/microsoft/windows-rs) |
 | windows-link | 0.101.0 | `MIT OR Apache-2.0` | [Source](https://github.com/microsoft/windows-rs) |
-| windows-sys | 0.61.2 | `MIT OR Apache-2.0` | [Source](https://github.com/microsoft/windows-rs) |
+| windows-link | 0.2.1 | `MIT OR Apache-2.0` | [Source](https://github.com/microsoft/windows-rs) |
 | windows-sys | 0.101.0 | `MIT OR Apache-2.0` | [Source](https://github.com/microsoft/windows-rs) |
+| windows-sys | 0.61.2 | `MIT OR Apache-2.0` | [Source](https://github.com/microsoft/windows-rs) |
 | zerocopy | 0.8.66 | `BSD-2-Clause OR Apache-2.0 OR MIT` | [Source](https://github.com/google/zerocopy) |
 | zerocopy-derive | 0.8.66 | `BSD-2-Clause OR Apache-2.0 OR MIT` | [Source](https://github.com/google/zerocopy) |
 | zlib-rs | 0.6.10 | `Zlib` | [Source](https://github.com/trifectatechfoundation/zlib-rs) |

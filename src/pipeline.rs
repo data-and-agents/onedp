@@ -1,7 +1,6 @@
 use crate::{graph, manifest, pack, tree, Result};
 use rusqlite::{
-    blob::ZeroBlob, params, Connection, DatabaseName, OpenFlags, OptionalExtension,
-    TransactionBehavior,
+    blob::ZeroBlob, params, Connection, OpenFlags, OptionalExtension, TransactionBehavior, MAIN_DB,
 };
 use rustix::fs::{renameat_with, RenameFlags};
 use serde::{Deserialize, Serialize};
@@ -66,12 +65,17 @@ const MANIFEST: &str = "SELECT f.path,o.digest,f.size,f.executable
     FROM files f LEFT JOIN objects o ON f.object=o.id
     WHERE f.snapshot=?1 AND f.path>coalesce(?2, -1) ORDER BY f.path LIMIT ?3";
 
+pub(crate) fn sql_u64(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<u64> {
+    let value: i64 = row.get(idx)?;
+    u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(idx, value))
+}
+
 pub(crate) fn entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Version)> {
     Ok((
         row.get(0)?,
         Version {
             digest: row.get(1)?,
-            size: row.get(2)?,
+            size: sql_u64(row, 2)?,
             executable: row.get(3)?,
         },
     ))
@@ -100,7 +104,7 @@ fn manifest_entries<'db>(
         let mut page = Vec::with_capacity(count as usize);
         let result = (|| -> Result<()> {
             let mut statement = db.prepare_cached(sql)?;
-            let rows = statement.query_map(params![id, after, count], entry)?;
+            let rows = statement.query_map(params![id, after, i64::try_from(count)?], entry)?;
             for row in rows {
                 page.push(Ok(row?));
             }
@@ -245,10 +249,12 @@ impl Pipeline {
         if !read_only {
             db.pragma_update(None, "foreign_keys", true)?;
             db.pragma_update(None, "synchronous", "FULL")?;
-            let page_size: u64 = db.pragma_query_value(None, "page_size", |row| row.get(0))?;
+            let page_size = db.pragma_query_value(None, "page_size", |row| sql_u64(row, 0))?;
             let limit = MAX_CATALOG / page_size;
-            let actual: u64 =
-                db.pragma_update_and_check(None, "max_page_count", limit, |row| row.get(0))?;
+            let actual =
+                db.pragma_update_and_check(None, "max_page_count", i64::try_from(limit)?, |row| {
+                    sql_u64(row, 0)
+                })?;
             if actual > limit {
                 return Err("pipeline catalog exceeds 4 GiB".into());
             }
@@ -470,7 +476,7 @@ impl Pipeline {
             "INSERT INTO snapshots (parent, created_at, message, run) VALUES (?1, ?2, ?3, ?4)",
             params![
                 parent,
-                SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+                i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?,
                 message,
                 record
             ],
@@ -495,7 +501,12 @@ impl Pipeline {
             let object = store(&tx, &mut stage, &version, writer.as_mut())?;
             if self.merkle {
                 tx.prepare_cached("INSERT INTO observed VALUES(?1,?2,?3,?4)")?
-                    .execute(params![path, object, version.size, version.executable])?;
+                    .execute(params![
+                        path,
+                        object,
+                        i64::try_from(version.size)?,
+                        version.executable
+                    ])?;
             } else {
                 tx.prepare_cached(
                     "INSERT INTO files(snapshot,path,object,size,executable)
@@ -505,7 +516,7 @@ impl Pipeline {
                     id,
                     path,
                     object,
-                    version.size,
+                    i64::try_from(version.size)?,
                     version.executable
                 ])?;
             }
@@ -890,7 +901,7 @@ fn snapshot(row: &rusqlite::Row<'_>) -> Result<Snapshot> {
     Ok(Snapshot {
         id: row.get(0)?,
         parent: row.get(1)?,
-        created_at: row.get(2)?,
+        created_at: sql_u64(row, 2)?,
         message: row.get(3)?,
         run: run.as_deref().map(serde_json::from_str).transpose()?,
     })
@@ -927,7 +938,12 @@ fn working_files(root: &Path) -> Result<Connection> {
     tree::visit(root, |path, mut file, executable| {
         let v = budget.observe(path, &mut file, &mut io::sink(), executable)?;
         tx.prepare_cached("INSERT INTO working VALUES (?1,?2,?3,?4)")?
-            .execute(params![path, v.digest, v.size, v.executable])?;
+            .execute(params![
+                path,
+                v.digest,
+                i64::try_from(v.size)?,
+                v.executable
+            ])?;
         Ok(())
     })?;
     tx.commit()?;
@@ -976,10 +992,10 @@ fn store(
     }
     db.execute(
         "INSERT INTO objects (digest, content) VALUES (?1, ?2)",
-        params![version.digest, ZeroBlob(i32::try_from(version.size)?)],
+        params![version.digest, ZeroBlob(version.size)],
     )?;
     let id = db.last_insert_rowid();
-    let mut blob = db.blob_open(DatabaseName::Main, "objects", "content", id, false)?;
+    let mut blob = db.blob_open(MAIN_DB, "objects", "content", id, false)?;
     io::copy(staged, &mut blob)?;
     Ok(id)
 }
@@ -1060,7 +1076,7 @@ mod tests {
         // Limit only the disposable database to force SQLITE_FULL during capture.
         pipeline
             .db
-            .pragma_update(Some(DatabaseName::Temp), "max_page_count", 3)?;
+            .pragma_update(Some("temp"), "max_page_count", 3)?;
         let error = pipeline.snapshot("full sort").unwrap_err();
         assert!(matches!(
             error.downcast_ref::<rusqlite::Error>(),
@@ -1070,7 +1086,7 @@ mod tests {
         assert!(pipeline.snapshot_files(first)? == original);
         pipeline
             .db
-            .pragma_update(Some(DatabaseName::Temp), "max_page_count", 1024)?;
+            .pragma_update(Some("temp"), "max_page_count", 1024)?;
         let next = pipeline.snapshot("retry")?;
         assert_eq!(next, first + 1);
         assert_eq!(pipeline.snapshot_files(next)?.len(), original.len() + 160);
