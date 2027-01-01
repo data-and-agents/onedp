@@ -142,9 +142,39 @@ pub(crate) struct Snapshot {
 
 #[derive(Serialize, Deserialize)]
 struct RunEvidence {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    declared: Option<Declaration>,
     before: i64,
     command: Vec<String>,
     exit_code: i32,
+}
+
+#[derive(Serialize, Deserialize, clap::Args)]
+pub(crate) struct Declaration {
+    /// Self-reported actor for this run only (128 bytes). Saved in history.
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent: Option<String>,
+    /// Public task summary for this run (1024 bytes). Never include secrets.
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    intent: Option<String>,
+}
+
+impl Declaration {
+    fn checked(self) -> Result<Option<Self>> {
+        for (value, limit) in [(&self.agent, 128), (&self.intent, 1024)] {
+            if value.as_ref().is_some_and(|s| {
+                s.trim().is_empty() || s.len() > limit || s.chars().any(char::is_control)
+            }) {
+                return Err(format!(
+                    "run declaration must be nonblank, single-line and at most {limit} bytes"
+                )
+                .into());
+            }
+        }
+        Ok((self.agent.is_some() || self.intent.is_some()).then_some(self))
+    }
 }
 
 pub(crate) struct RunOutcome {
@@ -559,7 +589,9 @@ impl Pipeline {
         &mut self,
         child_stdout_to_stderr: bool,
         allow_secret: bool,
+        declaration: Declaration,
     ) -> Result<RunOutcome> {
+        let declared = declaration.checked()?;
         let (before, config) = self.capture("Before ETL", None, allow_secret, read_config)?;
         self.maintain_graph(before);
         let mut args = config.command.iter();
@@ -577,6 +609,7 @@ impl Pipeline {
             .or_else(|| status.signal().map(|sig| 128 + sig))
             .unwrap_or(1);
         let evidence = RunEvidence {
+            declared,
             before,
             command: config.command,
             exit_code,

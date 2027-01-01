@@ -2195,3 +2195,30 @@ fn profile_bounds_and_sparse_records() {
     );
     fail(&root, &["graph", "profile", "1", ".env"], "sensitive");
 }
+
+#[test]
+fn declarations_belong_only_to_the_selected_run() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init"]);
+    fs::write(
+        root.join("onedp.json"),
+        r#"{"command":["sh","-c","exit 7"]}"#,
+    )
+    .unwrap();
+    fail(&root, &["run", "--intent", "  "], "declaration");
+    fail(&root, &["run", "--agent", &"a".repeat(129)], "declaration");
+    let failed = invoke(
+        &root,
+        &["run", "--agent", "analyst", "--intent", "check changes"],
+    );
+    assert_eq!(failed.status.code(), Some(7));
+    assert_eq!(invoke(&root, &["run"]).status.code(), Some(7));
+    let history = lineage(&root, &["--json", "log"]);
+    let snapshots = history["snapshots"].as_array().unwrap();
+    assert_eq!(snapshots.len(), 4);
+    assert!(snapshots[0]["run"].get("declared").is_none());
+    assert_eq!(
+        snapshots[2]["run"]["declared"],
+        serde_json::json!({"agent":"analyst","intent":"check changes"})
+    );
+}
