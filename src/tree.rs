@@ -214,9 +214,9 @@ fn walk_entries(
                 && decision != Decision::ExplicitAllow
                 && is_likely_secret(&path)
             {
-                return Err(format!(
+                return Err(crate::AppError::refused(format!(
                     "refusing to snapshot likely secret {path:?}; add it to .gitignore or .onedpignore, allow it in onedp.json \"include\", or pass --allow-secret"
-                )
+                ))
                 .into());
             }
             let child = openat(dir, name, REGULAR, Mode::empty())?;

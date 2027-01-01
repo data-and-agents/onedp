@@ -1859,6 +1859,129 @@ fn inferred_graph_rechecks_image_root_membership_and_repairs_damaged_parts() {
     assert_eq!(context, graph(&root, &["context", "2"]));
 }
 
+#[test]
+fn json_flag_emits_versioned_envelopes_and_keeps_run_stdout_clean() {
+    let (_scratch, root) = fixture();
+    let init: Value = serde_json::from_str(&run(&root, &["--json", "init"])).unwrap();
+    assert_eq!(init["schema_version"], 1);
+    assert!(init["root"]
+        .as_str()
+        .unwrap()
+        .ends_with(root.file_name().unwrap().to_str().unwrap()));
+
+    fs::write(root.join("data.csv"), "id,val\n1,a\n2,b\n").unwrap();
+    let snap: Value =
+        serde_json::from_str(&run(&root, &["snapshot", "--json", "-m", "v1"])).unwrap();
+    assert_eq!(snap["schema_version"], 1);
+    assert_eq!(snap["snapshot"], 1);
+
+    let status: Value = serde_json::from_str(&run(&root, &["status", "--json"])).unwrap();
+    assert_eq!(status["schema_version"], 1);
+    assert_eq!(status["head"], 1);
+    assert_eq!(status["clean"], true);
+    assert_eq!(status["changes"].as_array().unwrap().len(), 0);
+
+    let log: Value = serde_json::from_str(&run(&root, &["log", "--json"])).unwrap();
+    assert_eq!(log["schema_version"], 1);
+    assert_eq!(log["snapshots"][0]["id"], 1);
+    assert_eq!(log["snapshots"][0]["message"], "v1");
+
+    // Noisy failing ETL command: stdout must stay pure JSON and exit code 42 is preserved.
+    fs::write(
+        root.join("onedp.json"),
+        r#"{"command":["sh","-c","echo noisy-child-stdout && printf 'id,val\n1,a\n' > data.csv && exit 42"]}"#,
+    )
+    .unwrap();
+    let out = invoke(&root, &["run", "--json"]);
+    assert_eq!(out.status.code(), Some(42));
+    let run_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(run_json["schema_version"], 1);
+    assert_eq!(run_json["before"], 2);
+    assert_eq!(run_json["after"], 3);
+    assert_eq!(run_json["exit_code"], 42);
+    assert_eq!(run_json["ok"], false);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("noisy-child-stdout"));
+
+    let diff: Value = serde_json::from_str(&run(&root, &["diff", "2", "3", "--json"])).unwrap();
+    assert_eq!(diff["schema_version"], 1);
+    assert_eq!(diff["from"], 2);
+    assert_eq!(diff["to"], 3);
+    assert_eq!(diff["changes"][0]["kind"], "modified");
+    assert_eq!(diff["changes"][0]["path"], "data.csv");
+
+    let export = root.parent().unwrap().join("json-restore");
+    let restored: Value = serde_json::from_str(&run(
+        &root,
+        &["restore", "2", "--to", export.to_str().unwrap(), "--json"],
+    ))
+    .unwrap();
+    assert_eq!(restored["schema_version"], 1);
+    assert_eq!(restored["snapshot"], 2);
+    assert!(restored["destination"]
+        .as_str()
+        .unwrap()
+        .contains("json-restore"));
+}
+
+#[test]
+fn broken_pipe_exits_quietly_without_panicking() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init"]);
+    fs::write(root.join("data.csv"), "id\n1\n").unwrap();
+    run(&root, &["snapshot", "-m", "v1"]);
+
+    let (read_end, write_end) = std::io::pipe().unwrap();
+    drop(read_end);
+    let output = Command::new(env!("CARGO_BIN_EXE_onedp"))
+        .current_dir(&root)
+        .arg("status")
+        .stdout(std::process::Stdio::from(write_end))
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "status: {:?}", output.status);
+    assert!(
+        output.stderr.is_empty(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn json_parse_errors_use_json_envelope_and_preserve_help_and_version() {
+    let (_scratch, root) = fixture();
+    for args in [
+        &["--json", "snapshot", "--not-a-flag"][..],
+        &["snapshot", "--not-a-flag", "--json"][..],
+        &["--json"][..],
+    ] {
+        let output = invoke(&root, args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["schema_version"], 1);
+        assert_eq!(error["error"]["code"], 2);
+        assert_eq!(error["error"]["kind"], "usage");
+        assert!(error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("error:"));
+    }
+
+    for flag in ["--help", "--version"] {
+        let normal = invoke(&root, &[flag]);
+        let output = invoke(&root, &["--json", flag]);
+        assert_eq!(output.status.code(), Some(0));
+        assert!(!output.stdout.is_empty());
+        assert_eq!(output.stdout, normal.stdout);
+        assert!(output.stderr.is_empty());
+    }
+
+    let plain = invoke(&root, &["snapshot", "--not-a-flag"]);
+    assert_eq!(plain.status.code(), Some(2));
+    assert!(plain.stderr.starts_with(b"error: unexpected argument"));
+}
+
 #[cfg(unix)]
 #[test]
 fn run_terminated_by_signal_records_and_returns_signal_exit_code() {
@@ -2002,4 +2125,17 @@ fn git_exclude_is_read_from_linked_worktree_common_directory() {
 
     fs::write(root.join(".git"), "invalid\n").unwrap();
     fail(&root, &["snapshot"], "invalid .git file");
+}
+
+#[test]
+fn secret_refusal_returns_policy_exit_code() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init"]);
+    fs::write(root.join(".env"), "TOKEN=synthetic\n").unwrap();
+    let output = invoke(&root, &["snapshot", "--json"]);
+    assert_eq!(output.status.code(), Some(3));
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["code"], 3);
+    assert_eq!(error["error"]["kind"], "refused");
+    assert_eq!(invoke(&root, &["snapshot"]).status.code(), Some(3));
 }

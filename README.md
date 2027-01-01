@@ -168,3 +168,19 @@ or only partly read, check the saved files before drawing conclusions.
 onedp uses [Apache-2.0](LICENSE). See the [project notice](NOTICE),
 [contribution requirements](CONTRIBUTING.md), [security reporting](SECURITY.md),
 and [source provenance](PROVENANCE.md).
+
+## Machine-readable output and exit codes
+
+Pass `--json` before or after a subcommand (`init`, `snapshot`, `status`, `log`,
+`diff`, `restore`, `run`) to emit a single JSON object with `"schema_version": 1`
+on stdout. In `--json` mode, `onedp run` redirects the pipeline command's stdout
+to stderr so stdout remains valid JSON, and errors are written as JSON to stderr.
+`onedp` exits quietly with code `0` when stdout closes early (broken pipe).
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Success (or broken pipe on stdout) |
+| `1` | Runtime or catalog error |
+| `2` | Invalid arguments or usage error |
+| `3` | Refused by policy (for example, secret gate) |
+| child code | `onedp run` exits with the pipeline command's exit code (`128 + signal` on Unix signal termination) |
