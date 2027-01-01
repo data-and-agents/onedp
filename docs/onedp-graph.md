@@ -12,19 +12,30 @@ for tool-specific inputs and outputs.
 
 ## Trace a metric shift
 
-Have the pipeline write a numeric metric to a saved JSON file. For example,
-`metrics.json` could contain `{"validation":{"score":0.82}}`. Run the pipeline
-twice, changing the code or data between runs. In a new history the two
-after snapshots are 2 and 4. Use the IDs from `onedp log` in an existing one.
+Start in an empty directory with onedp v0.3.0, a POSIX shell and awk.
+This pipeline copies a column of whole numbers and saves their sum.
+In an existing history, use the after IDs from `onedp log` instead of 2 and 4.
 
 ```sh
+onedp init
+printf '%s\n' '{"command":["sh","transform.sh"]}' > onedp.json
+printf 'value\n2\n4\n' > input.csv
+cat > transform.sh <<'SH'
+set -eu
+cp input.csv output.csv
+awk 'NR > 1 {s += $1} END {printf "{\"total\":%d}\n", s}' output.csv > metrics.json
+SH
 onedp run --agent analyst --intent "Measure baseline"
-# Edit transform.py or the input dataset.
-onedp run --agent analyst --intent "Compare the new filter"
-onedp graph profile 4 features.csv --from 2
-onedp graph trace 2 4 --code transform.py --dataset features.csv \
-  --metric metrics.json --pointer /validation/score --human
+printf '6\n' >> input.csv
+onedp run --agent analyst --intent "Include a third observation"
+onedp graph profile 4 output.csv --from 2
+onedp graph trace 2 4 --code transform.sh --dataset output.csv \
+  --metric metrics.json --pointer /total --human
 ```
+
+The profile shows two rows becoming three and the mean rising from 3 to 4.
+The trace shows a total of 6 followed by 12, a delta of 6. Both commands
+exited successfully and the saved pre-run script stayed the same.
 
 Omit `--human` for graph JSON. Each run links its before and after snapshots
 to the selected code and dataset versions. A metric edge identifies the

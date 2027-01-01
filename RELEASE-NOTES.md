@@ -1,23 +1,21 @@
-# onedp v0.2.0 developer preview
+# onedp v0.3.0 developer preview
 
-This developer preview includes the changes merged into `main` since v0.1.0.
-It adds ignore-aware capture, a likely-secret policy gate, machine-readable
-JSON output, stable exit codes, and improved failure handling for pipeline
-runs.
+Compare two saved pipeline runs without rerunning the command or building
+an index. The [worked example](docs/onedp-graph.md#trace-a-metric-shift)
+shows how to inspect a total that doubled while the script stayed unchanged.
 
-- Snapshots respect Git ignore rules, including worktree gitdir excludes.
-- A likely-secret check can refuse a snapshot with policy exit code 3.
-- `--json` emits schema version 1 output for supported commands; pipeline
-  stdout is redirected so command output cannot corrupt the JSON response.
-- Failed pipeline commands keep the before snapshot and return the child exit
-  code, including signal termination on Unix.
-- Invalid arguments in JSON mode produce JSON errors, and a closed stdout pipe
-  exits quietly.
-- CI now checks stable Rust, the 1.89.0 minimum supported version, and
-  dependency advisories.
+- `graph profile` summarizes a saved CSV or JSON array of objects. Add
+  `--from` to compare rows, inferred types, missing counts and means.
+  Only complete pairs produce deltas. Files are limited to 2 MiB and 64
+  columns, with at most 10,000 records examined.
+- `run --agent NAME --intent TEXT` records optional, unverified declarations
+  in history, lineage and traces. Older runs have no declarations.
+- `graph trace` compares pre-run code and after-run datasets alongside
+  a numeric JSON value selected by pointer. Missing or ambiguous metrics
+  and files over 256 KiB give a null metric delta. Inspect exit codes and
+  file changes for stale results. The selected paths cannot establish cause.
 
-See the [installation guide](README.md#install-the-cli), [machine-readable
-output and exit codes](README.md#machine-readable-output-and-exit-codes), and
-[local storage and execution](docs/onedp-local.md). This is a developer preview;
-its binaries are not notarized by Apple. See [source provenance](PROVENANCE.md)
+See [installation](README.md#install-the-cli) for Apple Silicon macOS,
+x86-64 Linux musl, source and agent skill instructions. The macOS binary
+is ad hoc signed and has no Apple notarization. See [source provenance](PROVENANCE.md)
 and the dependency notices in `notices/`.

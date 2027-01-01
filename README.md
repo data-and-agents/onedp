@@ -11,7 +11,7 @@ Build data pipelines with agents. Version every meaningful change. Give future a
 ## Install the CLI
 
 Run the following in a terminal after the
-[v0.2.0 GitHub release](https://github.com/data-and-agents/onedp/releases/tag/v0.2.0)
+[v0.3.0 GitHub release](https://github.com/data-and-agents/onedp/releases/tag/v0.3.0)
 is available. It downloads the archive and `SHA256SUMS` over HTTPS and
 checks the entry for your archive before extraction or installation.
 
@@ -26,13 +26,13 @@ checks the entry for your archive before extraction or installation.
       target=x86_64-unknown-linux-musl
       ;;
     *)
-      printf '%s\n' 'No v0.2.0 binary archive for this system. See Install from source.' >&2
+      printf '%s\n' 'No v0.3.0 binary archive for this system. See Install from source.' >&2
       exit 1
       ;;
   esac
 
-  release=https://github.com/data-and-agents/onedp/releases/download/v0.2.0
-  archive="onedp-v0.2.0-${target}.tar.gz"
+  release=https://github.com/data-and-agents/onedp/releases/download/v0.3.0
+  archive="onedp-v0.3.0-${target}.tar.gz"
   download_dir=$(mktemp -d "${TMPDIR:-/tmp}/onedp.XXXXXX")
   trap 'rm -rf -- "$download_dir"' 0
   cd "$download_dir"
@@ -70,8 +70,8 @@ Gatekeeper can block a browser-downloaded copy that carries quarantine
 metadata. Use the terminal download above. If macOS still blocks execution,
 [build from source](#install-from-source).
 
-If v0.2.0 is available on crates.io, you can also use
-`cargo install onedp --version 0.2.0 --locked` with the build prerequisites
+If v0.3.0 is available on crates.io, you can also use
+`cargo install onedp --version 0.3.0 --locked` with the build prerequisites
 below.
 
 ### Install from source
@@ -92,12 +92,12 @@ CLI runs locally and supports offline workflows.
 
 ## Set up the agent skill
 
-Download `onedp-skill-v0.2.0.tar.gz` from the same GitHub release. Compare the
+Download `onedp-skill-v0.3.0.tar.gz` from the same GitHub release. Compare the
 digest against `SHA256SUMS` before extracting it. Review any existing skill
 at the destination before replacing it.
 
 ```sh
-tar -xzf onedp-skill-v0.2.0.tar.gz
+tar -xzf onedp-skill-v0.3.0.tar.gz
 skill_dir="$HOME/.agents/skills/onedp"
 mkdir -p "$skill_dir"
 cp onedp/SKILL.md "$skill_dir/SKILL.md"
@@ -138,7 +138,12 @@ onedp restore 1 --path biomass.csv --to ../biomass-before.csv
 - `restore` requires a fresh path outside any initialized pipeline. The parent directory must exist. Omit `--path` and supply a fresh directory to recover the full tree. Restore verifies bytes and preserves the owner executable bit.
 - Discovery samples CSV and JSON schemas and reads Parquet schema metadata. Indexed queries report dataset coverage, relationships, and source evidence. Check coverage and truncation before drawing conclusions. See [dataset evidence](docs/onedp-graph.md) and [integrations](docs/onedp-interoperability.md).
 
-Use [graph profile and trace](docs/onedp-graph.md#trace-a-metric-shift) to compare saved rows, inferred schemas and numeric metrics across runs. Add `--agent` and `--intent` to `onedp run` to record optional declarations in local history.
+[Trace a metric shift](docs/onedp-graph.md#trace-a-metric-shift) in two local
+runs. The example adds one row, raises the mean from 3 to 4 and changes a
+saved total from 6 to 12. Use `graph profile` to compare saved CSV or JSON
+data and `graph trace` to inspect the metric alongside code and run outcomes.
+Optional `onedp run --agent` and `--intent` values record what the caller
+declared. Check coverage and exit codes before drawing conclusions.
 
 ## Troubleshoot a run
 
