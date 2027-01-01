@@ -10,9 +10,65 @@ If an input was missing or only partly read, restore and compare the files
 directly to verify what changed. See [integrations](onedp-interoperability.md)
 for tool-specific inputs and outputs.
 
+## Trace a metric shift
+
+Have the pipeline write a numeric metric to a saved JSON file. For example,
+`metrics.json` could contain `{"validation":{"score":0.82}}`. Run the pipeline
+twice, changing the code or data between runs. In a new history the two
+after snapshots are 2 and 4. Use the IDs from `onedp log` in an existing one.
+
+```sh
+onedp run --agent analyst --intent "Measure baseline"
+# Edit transform.py or the input dataset.
+onedp run --agent analyst --intent "Compare the new filter"
+onedp graph profile 4 features.csv --from 2
+onedp graph trace 2 4 --code transform.py --dataset features.csv \
+  --metric metrics.json --pointer /validation/score --human
+```
+
+Omit `--human` for graph JSON. Each run links its before and after snapshots
+to the selected code and dataset versions. A metric edge identifies the
+after snapshot, JSON pointer and observed number. `code_changed` compares
+the two pre-run versions, including executable mode. The profile compares
+after versions. Deltas subtract the first value from the second.
+
+Check `exit_code`, `metric_file_changed` and the saved versions first.
+A failed run can leave an old score in place. A changed file can retain the
+same score. The delta compares saved observations even after failure.
+Missing files have no version. Missing, invalid, nonnumeric or oversized
+metrics yield a null delta. Select a numeric field with a slash-prefixed JSON
+pointer. Each metric file is limited to 256 KiB. Numbers use floating point.
+
+The selected paths express the caller's hypothesis. The trace cannot establish
+which files a process read or wrote, or what caused a change. Agent and intent
+are optional, unverified declarations on one after snapshot. They appear in
+history, lineage and traces. Use single-line, nonblank text up to 128 bytes
+for the agent and 1,024 for intent. Omit sensitive information. The CLI does
+not infer declarations from prompts or the environment. Existing command
+recording still applies. Older runs have no declarations.
+
+### Profile limits
+
+Profiles read only requested saved versions and store no additional data.
+Choose a headered `.csv` with data rows or a `.json` array of objects.
+A complete profile reports rows, inferred field types, missing counts and
+numeric counts, minima, maxima and means. CSV inference treats finite numeric
+strings as numbers and lowercase true and false as booleans. Quoting cannot
+recover writer types. Empty CSV fields, absent JSON keys and nulls count as
+missing. Nested values contribute their type only. Compare numeric means
+alongside numeric counts. Column names and aggregates may be sensitive.
+
+Each file is limited to 2 MiB and 64 distinct columns with nonblank names
+up to 128 bytes. Larger files, unsupported shapes and missing data give
+unknown coverage. CSV parsing follows the csv crate's permissive quoting
+rules. JSON parsing loads the bounded document. Profiles examine at most the
+first 10,000 records. Partial profiles give a sample count, with no estimate
+for the rest. Only complete pairs have row, inferred schema, missing count
+and mean deltas. Integrity errors stop the query.
+
 ## Rebuild the graph
 
-Discovery can inspect saved files without an index. Other graph queries need
+Discovery, profile and trace work without an index. Other graph queries need
 an index for each selected snapshot. Use `onedp init --graph` to index new
 snapshots automatically or run `onedp graph index SNAPSHOT`.
 
