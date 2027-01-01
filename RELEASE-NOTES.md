@@ -1,20 +1,23 @@
-# onedp v0.1.0
+# onedp v0.2.0 developer preview
 
-onedp saves local data pipeline snapshots and restores saved files to a fresh
-path. Use `onedp run` to capture a configured command's inputs and outputs,
-then use `log`, `lineage`, and `diff` to inspect the saved evidence.
+This developer preview includes the changes merged into `main` since v0.1.0.
+It adds ignore-aware capture, a likely-secret policy gate, machine-readable
+JSON output, stable exit codes, and improved failure handling for pipeline
+runs.
 
-- New pipelines store payloads in content packs. Identical payloads share one
-  stored copy within a pipeline.
-- Optional graph indexing tracks dataset schemas and relationships by
-  snapshot. Graph commands can use dbt and OpenLineage evidence.
-- The onedp skill guides inspection, validation, recovery, and handoff in
-  Codex. The GrassClover example walks through a local biomass pipeline.
+- Snapshots respect Git ignore rules, including worktree gitdir excludes.
+- A likely-secret check can refuse a snapshot with policy exit code 3.
+- `--json` emits schema version 1 output for supported commands; pipeline
+  stdout is redirected so command output cannot corrupt the JSON response.
+- Failed pipeline commands keep the before snapshot and return the child exit
+  code, including signal termination on Unix.
+- Invalid arguments in JSON mode produce JSON errors, and a closed stdout pipe
+  exits quietly.
+- CI now checks stable Rust, the 1.89.0 minimum supported version, and
+  dependency advisories.
 
-The [installation guide](README.md#install-the-cli) downloads and checks the
-binary archive in a terminal. The Apple Silicon binary has an ad hoc signature
-and no Apple notarization. If macOS blocks execution,
-[build from source](README.md#install-from-source).
-
-See the [local storage limits](docs/onedp-local.md). The CLI and skill use
-[Apache-2.0](LICENSE). See [source provenance](PROVENANCE.md) for attribution.
+See the [installation guide](README.md#install-the-cli), [machine-readable
+output and exit codes](README.md#machine-readable-output-and-exit-codes), and
+[local storage and execution](docs/onedp-local.md). This is a developer preview;
+its binaries are not notarized by Apple. See [source provenance](PROVENANCE.md)
+and the dependency notices in `notices/`.

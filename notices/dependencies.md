@@ -1,7 +1,7 @@
 # Locked dependency inventory
 
-Extracted from `cargo metadata --locked --offline --format-version 1`.
-The lockfile supplies the registry source and checksum for each listed version.
+Extracted from `cargo metadata --locked --format-version 1`.
+The lockfile supplies each registry package version and checksum.
 
 | Crate | Version | Declared license | Upstream source |
 | --- | --- | --- | --- |
