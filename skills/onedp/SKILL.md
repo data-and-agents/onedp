@@ -1,6 +1,6 @@
 ---
 name: onedp
-description: Build, inspect, compare, validate, recover, and hand off local onedp data pipelines using pinned snapshots and dataset evidence. Use when someone asks to build a pipeline, compare saved versions, or recover data with onedp.
+description: Build, inspect, compare, validate, recover, and hand off local onedp data pipelines using pinned snapshots and dataset evidence. Use when someone asks to build a pipeline, compare saved versions, trace a metric shift, or recover data with onedp.
 ---
 
 # Work on a local onedp pipeline
@@ -54,6 +54,30 @@ working outputs. If the process finishes but saving the after tree fails, check
 the live outputs before retrying. If graph maintenance warns after saving, keep
 the saved ID, fix
 the indexing error, and run `onedp graph index SNAPSHOT`.
+
+## Compare saved observations (v0.3.0)
+
+When authorized to run, use optional declarations such as
+`onedp run --agent analyst --intent "Measure baseline"`. Keep them single-line,
+nonblank and nonsecret (128 bytes for agent, 1,024 for intent). Report them
+as declarations. Never infer identity or purpose from a missing field.
+
+For inspection, pin two run after IDs from history and confirm the paths
+and numeric JSON pointer with the available evidence. For example, if the
+IDs are 2 and 4, use these read-only queries without rebuilding an index.
+
+```sh
+onedp graph profile 4 output.csv --from 2
+onedp graph trace 2 4 --code transform.sh --dataset output.csv \
+  --metric metrics.json --pointer /total
+```
+
+Compare pre-run code and after-run data. Report coverage and numeric counts
+before interpreting means. Only complete CSV or JSON object-array pairs yield
+profile deltas (2 MiB per file, 64 columns, first 10,000 records). Treat a
+null metric delta as unknown. Check both exit codes and metric file changes,
+since a failed run can leave a stale value. Metrics require unambiguous JSON
+up to 256 KiB. Selected paths cannot prove reads, writes or causation.
 
 ## Validate and explain
 
