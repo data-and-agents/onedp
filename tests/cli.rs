@@ -2139,3 +2139,59 @@ fn secret_refusal_returns_policy_exit_code() {
     assert_eq!(error["error"]["kind"], "refused");
     assert_eq!(invoke(&root, &["snapshot"]).status.code(), Some(3));
 }
+
+#[test]
+fn profile_saved_versions_only() {
+    for legacy in [false, true] {
+        let (_scratch, root) = fixture();
+        if legacy {
+            init_v2(&root)
+        } else {
+            run(&root, &["init"]);
+        }
+        let file = root.join("data.csv");
+        for data in ["x,label\n1,private-value\n3,b\n", "x,y\n4,\n", "malformed"] {
+            fs::write(&file, data).unwrap();
+            run(&root, &["snapshot", "-m", "data"]);
+        }
+        let report = lineage(&root, &["graph", "profile", "2", "data.csv", "--from", "1"]);
+        assert_eq!(report["delta"]["rows"], -1);
+        assert_eq!(report["delta"]["columns"]["x"]["mean"], 2.0);
+        assert_eq!(report["delta"]["columns"]["label"]["schema"], "removed");
+        assert_eq!(report["current"]["columns"]["y"]["missing"], 1);
+        assert!(!report.to_string().contains("private-value"));
+        assert_eq!(
+            lineage(&root, &["graph", "profile", "3", "data.csv"])["current"]["coverage"],
+            "unknown"
+        );
+        assert_eq!(
+            lineage(&root, &["graph", "profile", "1", "absent.csv"])["current"]["reason"],
+            "missing"
+        );
+    }
+}
+
+#[test]
+fn profile_bounds_and_sparse_records() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init"]);
+    fs::write(root.join("data.json"), r#"[{"x":1},{"y":true},{"x":null}]"#).unwrap();
+    fs::write(root.join("large.csv"), "x\n".repeat(10002)).unwrap();
+    fs::write(root.join("oversize.csv"), vec![b'a'; (2 << 20) + 1]).unwrap();
+    run(&root, &["snapshot", "-m", "data"]);
+    let report = lineage(&root, &["graph", "profile", "1", "data.json"]);
+    assert_eq!(report["current"]["columns"]["y"]["missing"], 2);
+    assert_eq!(report["current"]["columns"]["x"]["missing"], 2);
+    let sample = lineage(
+        &root,
+        &["graph", "profile", "1", "large.csv", "--from", "1"],
+    );
+    assert_eq!(sample["current"]["coverage"], "partial");
+    assert_eq!(sample["current"]["sampled_rows"], 10000);
+    assert!(sample["delta"].is_null());
+    assert_eq!(
+        lineage(&root, &["graph", "profile", "1", "oversize.csv"])["current"]["reason"],
+        "byte_limit"
+    );
+    fail(&root, &["graph", "profile", "1", ".env"], "sensitive");
+}

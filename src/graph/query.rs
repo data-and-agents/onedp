@@ -155,7 +155,10 @@ pub(super) fn execute(pipeline: &Pipeline, command: Command) -> Result<Value> {
     // Keep both graph projections on one SQLite read snapshot during a comparison.
     let tx = db.unchecked_transaction()?;
     let mut result = match command {
-        Command::Index { .. } | Command::Discover { .. } | Command::ExportOpenlineage { .. } => {
+        Command::Profile { .. }
+        | Command::Index { .. }
+        | Command::Discover { .. }
+        | Command::ExportOpenlineage { .. } => {
             unreachable!()
         }
         Command::Interop { snapshot, limit } => {

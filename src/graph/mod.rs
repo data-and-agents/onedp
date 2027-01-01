@@ -1,6 +1,7 @@
 mod coco;
 mod discovery;
 mod interop;
+mod profile;
 mod query;
 mod schema;
 mod versioned;
@@ -29,6 +30,13 @@ const MAX_PATH: usize = 512;
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
+    /// Summarize a saved CSV or JSON record array, optionally against an earlier snapshot.
+    Profile {
+        snapshot: i64,
+        path: String,
+        #[arg(long)]
+        from: Option<i64>,
+    },
     /// Build the graph for a saved snapshot.
     Index {
         snapshot: i64,
@@ -287,6 +295,11 @@ pub(crate) fn execute(pipeline: &Pipeline, command: Command) -> Result<()> {
         return Ok(());
     }
     let result = match command {
+        Command::Profile {
+            snapshot,
+            path,
+            from,
+        } => profile::compare(pipeline, &path, from, snapshot)?,
         Command::Index { snapshot, rebuild } => {
             serde_json::to_value(index(pipeline, snapshot, rebuild)?)?
         }

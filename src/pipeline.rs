@@ -322,6 +322,11 @@ impl Pipeline {
         self.root.join(tree::STATE).join("graph.sqlite3")
     }
 
+    pub(crate) fn saved_version(&self, snapshot: i64, path: &str) -> Result<Option<Version>> {
+        check_snapshot(&self.db, snapshot)?;
+        lookup(&self.db, self.merkle, snapshot, path)
+    }
+
     pub(crate) fn snapshot_files(&self, snapshot: i64) -> Result<Files> {
         check_snapshot(&self.db, snapshot)?;
         self.entries(Some(snapshot), None, None, MANIFEST_BATCH)?
