@@ -4,6 +4,7 @@ mod interop;
 mod profile;
 mod query;
 mod schema;
+mod trace;
 mod versioned;
 
 use crate::{
@@ -30,6 +31,8 @@ const MAX_PATH: usize = 512;
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
+    /// Compare selected evidence at two run after snapshots.
+    Trace(trace::Selection),
     /// Summarize a saved CSV or JSON record array, optionally against an earlier snapshot.
     Profile {
         snapshot: i64,
@@ -295,6 +298,7 @@ pub(crate) fn execute(pipeline: &Pipeline, command: Command) -> Result<()> {
         return Ok(());
     }
     let result = match command {
+        Command::Trace(selection) => return selection.execute(pipeline),
         Command::Profile {
             snapshot,
             path,

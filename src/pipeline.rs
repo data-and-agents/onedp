@@ -137,16 +137,16 @@ pub(crate) struct Snapshot {
     parent: Option<i64>,
     pub created_at: u64,
     pub message: String,
-    run: Option<RunEvidence>,
+    pub run: Option<RunEvidence>,
 }
 
 #[derive(Serialize, Deserialize)]
-struct RunEvidence {
+pub(crate) struct RunEvidence {
     #[serde(skip_serializing_if = "Option::is_none")]
-    declared: Option<Declaration>,
-    before: i64,
+    pub declared: Option<Declaration>,
+    pub before: i64,
     command: Vec<String>,
-    exit_code: i32,
+    pub exit_code: i32,
 }
 
 #[derive(Serialize, Deserialize, clap::Args)]
@@ -729,6 +729,17 @@ impl Pipeline {
         Ok(records)
     }
 
+    pub(crate) fn record(&self, id: i64) -> Result<Snapshot> {
+        let mut query = self
+            .db
+            .prepare("SELECT id, parent, created_at, message, run FROM snapshots WHERE id = ?1")?;
+        let mut rows = query.query([id])?;
+        snapshot(
+            rows.next()?
+                .ok_or_else(|| format!("unknown snapshot {id}"))?,
+        )
+    }
+
     pub(crate) fn lineage(
         &self,
         id: Option<i64>,
@@ -737,16 +748,7 @@ impl Pipeline {
         mut out: impl Write,
     ) -> Result<()> {
         let id = self.require_snapshot(id)?;
-        let record = {
-            let mut query = self.db.prepare(
-                "SELECT id, parent, created_at, message, run FROM snapshots WHERE id = ?1",
-            )?;
-            let mut rows = query.query([id])?;
-            snapshot(
-                rows.next()?
-                    .ok_or_else(|| format!("unknown snapshot {id}"))?,
-            )?
-        };
+        let record = self.record(id)?;
         write!(out, "{{\"schema_version\":{FORMAT},\"snapshot\":")?;
         serde_json::to_writer_pretty(&mut out, &record)?;
         write!(out, ",\"files\":{{")?;
