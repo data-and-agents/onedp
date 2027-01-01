@@ -89,18 +89,19 @@ struct Page {
     limit: Option<u32>,
 }
 
-fn execute(command: Command) -> Result<()> {
+fn execute(command: Command) -> Result<ExitCode> {
     let cwd = env::current_dir()?.canonicalize()?;
     if let Command::Init { graph, no_graph } = command {
         let maintenance = if graph || no_graph { Some(graph) } else { None };
         Pipeline::init(&cwd, maintenance)?;
         println!("Initialized {}", cwd.display());
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
 
     if let Command::Graph(command) = command {
         let pipeline = Pipeline::discover_read_only(&cwd)?;
-        return graph::execute(&pipeline, command);
+        graph::execute(&pipeline, command)?;
+        return Ok(ExitCode::SUCCESS);
     }
     let mut pipeline = Pipeline::discover(&cwd)?;
     match command {
@@ -148,10 +149,20 @@ fn execute(command: Command) -> Result<()> {
             pipeline.lineage(snapshot, &page.after, page.limit, std::io::stdout().lock())?
         }
         Command::Run { allow_secret } => {
-            println!("Snapshot {}", pipeline.run(allow_secret)?);
+            let outcome = pipeline.run(allow_secret)?;
+            if outcome.exit_code == 0 {
+                println!("Snapshot {}", outcome.after);
+                return Ok(ExitCode::SUCCESS);
+            }
+            eprintln!(
+                "onedp: ETL failed with exit code {}; before snapshot {} and failed snapshot {} are available",
+                outcome.exit_code, outcome.before, outcome.after
+            );
+            let code = u8::try_from(outcome.exit_code & 0xff).unwrap_or(1);
+            return Ok(ExitCode::from(if code == 0 { 1 } else { code }));
         }
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn print_change(path: &str, old: Option<&Version>, new: Option<&Version>, details: bool) {
@@ -179,7 +190,7 @@ fn print_change(path: &str, old: Option<&Version>, new: Option<&Version>, detail
 
 fn main() -> ExitCode {
     match execute(Cli::parse().command) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
             eprintln!("onedp: {error}");
             ExitCode::FAILURE

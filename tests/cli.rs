@@ -220,9 +220,39 @@ fn etl_requires_explicit_execution_and_records_observed_snapshots() {
         r#"{"command":["sh","-c","exit 7"]}"#,
     )
     .unwrap();
-    fail(&root, &["run"], "before snapshot 3 is available");
-    assert!(lineage(&root, &["lineage"])["snapshot"]["run"].is_null());
-    fail(&root, &["lineage", "4"], "unknown snapshot 4");
+    let failed = invoke(&root, &["run"]);
+    assert_eq!(failed.status.code(), Some(7));
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(stderr.contains("before snapshot 3"), "{stderr}");
+    assert!(stderr.contains("failed snapshot 4"), "{stderr}");
+    let after_fail = lineage(&root, &["lineage", "4"]);
+    assert_eq!(
+        after_fail["snapshot"]["message"],
+        "After ETL (failed, exit 7)"
+    );
+    assert_eq!(after_fail["snapshot"]["run"]["before"], 3);
+    assert_eq!(after_fail["snapshot"]["run"]["exit_code"], 7);
+}
+
+#[test]
+fn failed_run_preserves_modified_files_and_child_exit_code() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init"]);
+    fs::write(root.join("data.csv"), "id,val\n1,a\n2,b\n").unwrap();
+    fs::write(
+        root.join("onedp.json"),
+        r#"{"command":["sh","-c","printf 'id,val\n1,a\n' > data.csv && exit 42"]}"#,
+    )
+    .unwrap();
+
+    let output = invoke(&root, &["run"]);
+    assert_eq!(output.status.code(), Some(42));
+    let diff = run(&root, &["diff", "1", "2"]);
+    assert!(diff.contains("M\t\"data.csv\""), "{diff}");
+    let failed = lineage(&root, &["lineage", "2"]);
+    assert_eq!(failed["snapshot"]["message"], "After ETL (failed, exit 42)");
+    assert_eq!(failed["snapshot"]["run"]["before"], 1);
+    assert_eq!(failed["snapshot"]["run"]["exit_code"], 42);
 }
 
 #[test]
@@ -1827,6 +1857,28 @@ fn inferred_graph_rechecks_image_root_membership_and_repairs_damaged_parts() {
     fail(&root, &["graph", "context", "2"], "failed verification");
     graph(&root, &["index", "2", "--rebuild"]);
     assert_eq!(context, graph(&root, &["context", "2"]));
+}
+
+#[cfg(unix)]
+#[test]
+fn run_terminated_by_signal_records_and_returns_signal_exit_code() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init"]);
+    fs::write(
+        root.join("onedp.json"),
+        r#"{"command":["sh","-c","kill -TERM $$"]}"#,
+    )
+    .unwrap();
+
+    let output = invoke(&root, &["run"]);
+    assert_eq!(output.status.code(), Some(128 + 15));
+    let failed = lineage(&root, &["lineage", "2"]);
+    assert_eq!(
+        failed["snapshot"]["message"],
+        "After ETL (failed, exit 143)"
+    );
+    assert_eq!(failed["snapshot"]["run"]["before"], 1);
+    assert_eq!(failed["snapshot"]["run"]["exit_code"], 143);
 }
 
 #[test]
