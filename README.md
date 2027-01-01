@@ -11,7 +11,7 @@ Build data pipelines with agents. Version every meaningful change. Give future a
 ## Install the CLI
 
 Run the following in a terminal after the
-[v0.1.0 GitHub release](https://github.com/data-and-agents/onedp/releases/tag/v0.1.0)
+[v0.2.0 GitHub release](https://github.com/data-and-agents/onedp/releases/tag/v0.2.0)
 is available. It downloads the archive and `SHA256SUMS` over HTTPS and
 checks the entry for your archive before extraction or installation.
 
@@ -26,13 +26,13 @@ checks the entry for your archive before extraction or installation.
       target=x86_64-unknown-linux-musl
       ;;
     *)
-      printf '%s\n' 'No v0.1.0 binary archive for this system. See Install from source.' >&2
+      printf '%s\n' 'No v0.2.0 binary archive for this system. See Install from source.' >&2
       exit 1
       ;;
   esac
 
-  release=https://github.com/data-and-agents/onedp/releases/download/v0.1.0
-  archive="onedp-v0.1.0-${target}.tar.gz"
+  release=https://github.com/data-and-agents/onedp/releases/download/v0.2.0
+  archive="onedp-v0.2.0-${target}.tar.gz"
   download_dir=$(mktemp -d "${TMPDIR:-/tmp}/onedp.XXXXXX")
   trap 'rm -rf -- "$download_dir"' 0
   cd "$download_dir"
@@ -70,8 +70,8 @@ Gatekeeper can block a browser-downloaded copy that carries quarantine
 metadata. Use the terminal download above. If macOS still blocks execution,
 [build from source](#install-from-source).
 
-If v0.1.0 is available on crates.io, you can also use
-`cargo install onedp --version 0.1.0 --locked` with the build prerequisites
+If v0.2.0 is available on crates.io, you can also use
+`cargo install onedp --version 0.2.0 --locked` with the build prerequisites
 below.
 
 ### Install from source
@@ -92,12 +92,12 @@ CLI runs locally and supports offline workflows.
 
 ## Set up the agent skill
 
-Download `onedp-skill-v0.1.0.tar.gz` from the same GitHub release. Compare the
+Download `onedp-skill-v0.2.0.tar.gz` from the same GitHub release. Compare the
 digest against `SHA256SUMS` before extracting it. Review any existing skill
 at the destination before replacing it.
 
 ```sh
-tar -xzf onedp-skill-v0.1.0.tar.gz
+tar -xzf onedp-skill-v0.2.0.tar.gz
 skill_dir="$HOME/.agents/skills/onedp"
 mkdir -p "$skill_dir"
 cp onedp/SKILL.md "$skill_dir/SKILL.md"

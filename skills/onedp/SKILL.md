@@ -12,7 +12,9 @@ pipeline and how to get an earlier version back.” The user can select the
 skill as `$onedp` in Codex. Check the current environment for onedp and any
 requirements for the task. Explain what is missing if you cannot proceed.
 
-Check `onedp --version` and `onedp --help`. Locate the intended pipeline and
+Check `onedp --version` and `onedp --help`. Use `--json` when a caller needs
+machine-readable output, and interpret the documented exit codes rather than
+parsing human messages. Locate the intended pipeline and
 its nearest `.onedp` ancestor. Use `onedp log` to pin exact IDs and
 `onedp status` before changing a working tree. IDs are local to the pipeline.
 History and graph queries can answer inspection requests without executing the
@@ -23,7 +25,9 @@ directory containing the intended data, code, and configuration. Check regular
 files, including Git-ignored and hidden files, before capture. Exclude secrets,
 unrelated files, caches, virtual environments, and logs by keeping them outside.
 Use trusted local executables and scripts. Review arguments and environment
-requirements. Avoid recording secrets in commands or configuration.
+requirements. Avoid recording secrets in commands or configuration. Snapshot
+capture can refuse likely secrets with policy exit code 3; review the flagged
+path and keep credentials outside the pipeline rather than bypassing the gate.
 
 For a trial, look for `examples/grassclover/README.md` in the available onedp
 source or package.
@@ -44,10 +48,11 @@ in the pipeline root. Use a separate native run for each meaningful stage.
 After a success, read `onedp lineage AFTER` to get the actual `run.before`
 ID and recorded command. Use `snapshot -m MESSAGE` for a manual milestone.
 
-On failure, inspect the error, `log`, and `status`. A failed process can
-leave partial working outputs and a usable before snapshot. If the process
-finishes but saving the after tree fails, check the live outputs before
-retrying. If graph maintenance warns after saving, keep the saved ID, fix
+On failure, inspect the error, `log`, and `status`. A failed process keeps a
+usable before snapshot and returns the child exit code; it can leave partial
+working outputs. If the process finishes but saving the after tree fails, check
+the live outputs before retrying. If graph maintenance warns after saving, keep
+the saved ID, fix
 the indexing error, and run `onedp graph index SNAPSHOT`.
 
 ## Validate and explain
