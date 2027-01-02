@@ -1039,7 +1039,7 @@ impl Pipeline {
                 crate::ErrorReason::FileTooLarge,
                 format!("path {path:?} ({} bytes) exceeds text limit of {max_bytes} bytes", fmeta.len()),
                 Some(if fmeta.len() > HARD_TEXT_MAX_BYTES {
-                    "Restore the file to a fresh path outside the pipeline.".into()
+                    "Inspect the working file directly.".into()
                 } else {
                     format!(
                         "Pass --max-bytes {} (up to {HARD_TEXT_MAX_BYTES}) or inspect the file directly.",
@@ -1574,9 +1574,21 @@ fn read_config(db: &Connection, id: i64, packs: Option<&Path>) -> Result<Config>
 }
 
 fn validate_command(command: &[String], label: &str) -> Result<()> {
-    if command.first().is_none_or(String::is_empty) || command.iter().any(|arg| arg.contains('\0'))
-    {
-        return Err(format!("set {label} to an executable followed by its arguments").into());
+    if command.first().is_none_or(String::is_empty) {
+        return Err(crate::AppError::error(
+            crate::ErrorReason::MissingCommand,
+            format!("set {label} to an executable followed by its arguments"),
+            Some("Pass an executable and its arguments after --.".into()),
+        )
+        .into());
+    }
+    if command.iter().any(|arg| arg.contains('\0')) {
+        return Err(crate::AppError::error(
+            crate::ErrorReason::InvalidConfig,
+            format!("{label} contains an invalid argument"),
+            Some("Remove NUL bytes from the command arguments after --.".into()),
+        )
+        .into());
     }
     Ok(())
 }

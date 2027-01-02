@@ -1358,13 +1358,9 @@ fn blocked_output_allows_snapshot_and_resumes_the_original_result() {
     }
     run(&root, &["snapshot"]);
     // Leave enough pending output to fill a pipe on both supported platforms.
-    for (i, args) in [
-        vec!["lineage"],
-        vec!["diff", "1", "2", "--all"],
-        vec!["diff", "1", "--all"],
-    ]
-    .into_iter()
-    .enumerate()
+    for (i, args) in [vec!["lineage"], vec!["diff", "1", "2"], vec!["diff", "1"]]
+        .into_iter()
+        .enumerate()
     {
         let expected = run(&root, &args);
         assert!(expected.len() > 256 * 1024);
@@ -3308,8 +3304,8 @@ fn output_caps_truncate_with_totals_and_never_hide_refusals() {
         "second preview page must still include the refused secret"
     );
 
-    // Preview --all returns every entry.
-    let prev_all_out = invoke(&root, &["preview", "--all", "--json"]);
+    // Preview without --limit returns every entry.
+    let prev_all_out = invoke(&root, &["preview", "--json"]);
     assert_eq!(prev_all_out.status.code(), Some(3));
     let prev_all: Value = serde_json::from_slice(&prev_all_out.stdout).unwrap();
     assert_eq!(prev_all["truncated"], false);
@@ -3350,8 +3346,8 @@ fn output_caps_truncate_with_totals_and_never_hide_refusals() {
     assert_eq!(st_past["total"], 115);
     assert_eq!(st_past["changes"].as_array().unwrap().len(), 0);
 
-    // Status --all returns all 115.
-    let st_all: Value = serde_json::from_str(&run(&root, &["status", "--all", "--json"])).unwrap();
+    // Status without --limit returns all 115.
+    let st_all: Value = serde_json::from_str(&run(&root, &["status", "--json"])).unwrap();
     assert_eq!(st_all["truncated"], false);
     assert_eq!(st_all["changes"].as_array().unwrap().len(), 115);
 
@@ -3370,8 +3366,7 @@ fn output_caps_truncate_with_totals_and_never_hide_refusals() {
     assert_eq!(d["changes"].as_array().unwrap().len(), 100);
     assert!(d["next_after"].as_str().is_some());
 
-    let d_all: Value =
-        serde_json::from_str(&run(&root, &["diff", "1", "2", "--all", "--json"])).unwrap();
+    let d_all: Value = serde_json::from_str(&run(&root, &["diff", "1", "2", "--json"])).unwrap();
     assert_eq!(d_all["total"], 115);
     assert_eq!(d_all["truncated"], false);
     assert_eq!(d_all["changes"].as_array().unwrap().len(), 115);
@@ -3538,6 +3533,31 @@ fn text_above_hard_limit_hints_external_restore_only() {
 }
 
 #[test]
+fn empty_one_off_command_reports_missing_command() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    for args in [
+        &["--json", "run", "--", ""][..],
+        &["run", "--json", "--", ""][..],
+    ] {
+        let output = invoke(&root, args);
+        assert_eq!(output.status.code(), Some(1), "args={args:?}");
+        let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(err["error"]["reason"], "missing_command", "err={err}");
+        assert_eq!(
+            err["error"]["message"],
+            "before capture failed: set command to an executable followed by its arguments"
+        );
+        assert_eq!(
+            err["error"]["hint"],
+            "Pass an executable and its arguments after --."
+        );
+        assert!(err["error"]["run"]["before"].is_null());
+    }
+    assert_eq!(run(&root, &["log"]).lines().count(), 0);
+}
+
+#[test]
 fn timeout_survives_failed_after_capture_and_differs_from_exit_124() {
     let (_scratch, root) = fixture();
     run(&root, &["init", "--no-graph"]);
@@ -3614,7 +3634,7 @@ fn timeout_survives_failed_after_capture_and_differs_from_exit_124() {
 }
 
 #[test]
-fn preview_hint_uses_full_tree_and_zero_limit_is_usage() {
+fn preview_hint_uses_full_tree_and_zero_limit_returns_no_entries() {
     let (_scratch, root) = fixture();
     run(&root, &["init", "--no-graph"]);
     fs::write(root.join(".env"), "SECRET=1\n").unwrap();
@@ -3635,22 +3655,87 @@ fn preview_hint_uses_full_tree_and_zero_limit_is_usage() {
     assert!(hint.contains("winning include"), "hint={hint}");
     assert!(!hint.contains(".onedpignore"), "hint={hint}");
 
-    for args in [
-        &["preview", "--limit", "0", "--json"][..],
-        &["status", "--limit", "0", "--json"][..],
-        &["diff", "--limit", "0", "--json"][..],
-        &["lineage", "--limit", "0", "--json"][..],
+    run(&root, &["snapshot", "--allow-secret", "-m", "v1"]);
+    fs::write(root.join("data.csv"), "id\n2\n").unwrap();
+    fs::write(root.join("notes.txt"), "n\n").unwrap();
+    // --limit 0 is accepted, as it was for diff and lineage before caps existed.
+    // It returns no limited entries and exits 0 unless a refusal applies.
+    let d0: Value = serde_json::from_str(&run(&root, &["diff", "--limit", "0", "--json"])).unwrap();
+    assert_eq!(d0["changes"].as_array().unwrap().len(), 0);
+    let lineage0 = run(&root, &["lineage", "--limit", "0"]);
+    assert!(lineage0.contains("\"files\":{}"), "lineage0={lineage0}");
+
+    // When entries remain, a zero page is truncated and next_after repeats the
+    // input cursor, so a caller can resume there with a positive limit.
+    for (args, cursor) in [
+        (&["status", "--limit", "0", "--json"][..], ""),
+        (
+            &["status", "--after", "data.csv", "--limit", "0", "--json"][..],
+            "data.csv",
+        ),
+        (&["diff", "--limit", "0", "--json"][..], ""),
     ] {
-        let output = invoke(&root, args);
-        assert_eq!(output.status.code(), Some(2), "args={args:?}");
-        let err: Value = serde_json::from_slice(&output.stderr).unwrap();
-        assert_eq!(err["error"]["reason"], "invalid_usage");
-        assert!(err["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("--limit must be at least 1"));
+        let page: Value = serde_json::from_str(&run(&root, args)).unwrap();
+        assert_eq!(
+            page["changes"].as_array().unwrap().len(),
+            0,
+            "args={args:?}"
+        );
+        assert_eq!(page["truncated"], true, "args={args:?}");
+        assert_eq!(page["next_after"], cursor, "args={args:?}");
     }
+    let resumed: Value = serde_json::from_str(&run(
+        &root,
+        &["status", "--after", "data.csv", "--limit", "1", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(resumed["changes"].as_array().unwrap().len(), 1);
+
+    let preview0 = invoke(&root, &["preview", "--limit", "0", "--json"]);
+    assert_eq!(preview0.status.code(), Some(3));
+    let page: Value = serde_json::from_slice(&preview0.stdout).unwrap();
+    let entries = page["entries"].as_array().unwrap();
+    assert!(
+        entries.iter().all(|e| e["action"] == "refuse"),
+        "zero preview page must list only refusals: {page}"
+    );
+    assert!(entries.iter().any(|e| e["path"] == ".env"));
+    assert_eq!(page["truncated"], true);
+    assert_eq!(page["next_after"], "");
 }
+#[test]
+fn oversized_working_file_in_text_diff_hints_inspect_not_restore() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    fs::write(root.join("grow.txt"), "small\n").unwrap();
+    run(&root, &["snapshot", "-m", "small"]);
+    let big = "x".repeat(1024 * 1024 + 10);
+    fs::write(root.join("grow.txt"), &big).unwrap();
+    fs::write(root.join("unsaved.txt"), &big).unwrap();
+    for path in ["grow.txt", "unsaved.txt"] {
+        let output = invoke(&root, &["diff", "1", "--text", "--path", path, "--json"]);
+        assert_eq!(output.status.code(), Some(1), "path={path}");
+        let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(err["error"]["reason"], "file_too_large", "path={path}");
+        assert_eq!(
+            err["error"]["hint"], "Inspect the working file directly.",
+            "path={path}"
+        );
+    }
+    // A saved oversized file keeps the external-restore hint.
+    run(&root, &["snapshot", "-m", "big"]);
+    let output = invoke(
+        &root,
+        &["diff", "1", "2", "--text", "--path", "grow.txt", "--json"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(
+        err["error"]["hint"],
+        "Restore the file to a fresh path outside the pipeline."
+    );
+}
+
 #[test]
 fn config_pattern_and_size_errors_have_stable_reasons() {
     let (_scratch, root) = fixture();
@@ -3685,9 +3770,40 @@ fn config_pattern_and_size_errors_have_stable_reasons() {
     }
 
     fs::write(root.join("onedp.json"), "{\"command\":[]}\n").unwrap();
-    fs::write(root.join(".onedpignore"), "{bad\n").unwrap();
-    let output = invoke(&root, &["preview", "--json"]);
-    assert_eq!(output.status.code(), Some(1));
-    let err: Value = serde_json::from_slice(&output.stderr).unwrap();
-    assert_eq!(err["error"]["reason"], "error");
+    let big = vec![b'x'; (1 << 20) + 1];
+    for name in [".onedpignore", ".gitignore"] {
+        for (contents, reason, message) in [
+            (
+                b"{bad\n".to_vec(),
+                "invalid_config",
+                "invalid capture pattern in ignore rules or onedp.json".to_owned(),
+            ),
+            (
+                b"a\xff\n".to_vec(),
+                "invalid_config",
+                "stream did not contain valid UTF-8".to_owned(),
+            ),
+            (
+                big.clone(),
+                "size_limit",
+                format!("ignore file {name:?} exceeds 1 MiB"),
+            ),
+        ] {
+            fs::write(root.join(name), contents).unwrap();
+            for args in [&["preview", "--json"][..], &["snapshot", "--json"][..]] {
+                let output = invoke(&root, args);
+                assert_eq!(output.status.code(), Some(1), "name={name} args={args:?}");
+                let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+                assert_eq!(
+                    err["error"]["reason"], reason,
+                    "name={name} args={args:?} err={err}"
+                );
+                assert_eq!(
+                    err["error"]["message"], message,
+                    "name={name} args={args:?}"
+                );
+            }
+        }
+        fs::remove_file(root.join(name)).unwrap();
+    }
 }
