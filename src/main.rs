@@ -18,6 +18,7 @@ mod tree;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const JSON_SCHEMA_VERSION: u32 = 1;
+const DEFAULT_OUTPUT_LIMIT: u32 = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -175,6 +176,12 @@ enum Command {
         /// Simulate allowing likely secrets for this preview only.
         #[arg(long)]
         allow_secret: bool,
+        /// Maximum number of entries to print (defaults to 100; refusals are never hidden).
+        #[arg(long, conflicts_with = "all")]
+        limit: Option<u32>,
+        /// Print all preview entries without the default cap.
+        #[arg(long)]
+        all: bool,
     },
     /// Save the current pipeline files and update the graph if enabled.
     Snapshot {
@@ -185,7 +192,10 @@ enum Command {
         allow_secret: bool,
     },
     /// List changes since the latest snapshot.
-    Status,
+    Status {
+        #[command(flatten)]
+        page: OutputPage,
+    },
     /// List recent snapshots, newest first.
     Log {
         #[arg(short = 'n', long, default_value_t = 20)]
@@ -209,7 +219,7 @@ enum Command {
         from: Option<i64>,
         to: Option<i64>,
         #[command(flatten)]
-        page: Page,
+        page: OutputPage,
         /// Emit a size-capped unified text diff for one file (requires --path).
         #[arg(long, requires = "path")]
         text: bool,
@@ -264,6 +274,29 @@ struct Page {
     limit: Option<u32>,
 }
 
+#[derive(clap::Args)]
+struct OutputPage {
+    /// Start strictly after this logical path (in UTF-8 byte order).
+    #[arg(long, default_value = "")]
+    after: String,
+    /// Maximum number of entries to print (defaults to 100).
+    #[arg(long, conflicts_with = "all")]
+    limit: Option<u32>,
+    /// Print all entries without the default cap.
+    #[arg(long)]
+    all: bool,
+}
+
+impl OutputPage {
+    fn effective_limit(&self) -> Option<u32> {
+        if self.all {
+            None
+        } else {
+            Some(self.limit.unwrap_or(DEFAULT_OUTPUT_LIMIT))
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct Envelope<T: Serialize> {
     schema_version: u32,
@@ -306,10 +339,49 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    if let Command::Preview { allow_secret } = command {
-        let preview = Pipeline::preview(&cwd, allow_secret)?;
+    if let Command::Preview {
+        allow_secret,
+        limit,
+        all,
+    } = command
+    {
+        let mut preview = Pipeline::preview(&cwd, allow_secret)?;
+        let total_entries = preview.entries.len();
+        let cap = if all {
+            None
+        } else {
+            Some(limit.unwrap_or(DEFAULT_OUTPUT_LIMIT) as usize)
+        };
+        let truncated = if let Some(cap) = cap {
+            if preview.entries.len() > cap {
+                let (mut refused, others): (Vec<_>, Vec<_>) = preview
+                    .entries
+                    .into_iter()
+                    .partition(|e| e.action == tree::Action::Refuse);
+                let remaining = cap.saturating_sub(refused.len());
+                refused.extend(others.into_iter().take(remaining));
+                refused.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+                preview.entries = refused;
+                preview.entries.len() < total_entries
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         if json {
-            write_json(&mut out, &preview)?;
+            write_json(
+                &mut out,
+                serde_json::json!({
+                    "entries": preview.entries,
+                    "files": preview.files,
+                    "bytes": preview.bytes,
+                    "refused": preview.refused,
+                    "allow_secret": preview.allow_secret,
+                    "total_entries": total_entries,
+                    "truncated": truncated,
+                }),
+            )?;
         } else {
             for entry in &preview.entries {
                 let action = match entry.action {
@@ -318,12 +390,12 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
                     tree::Action::Prune => "prune",
                     tree::Action::Refuse => "refuse",
                 };
-                write!(out, "{action}\t{:?}\t{}", entry.path, entry.reason)?;
+                write!(out, "{action}	{:?}	{}", entry.path, entry.reason)?;
                 if let Some(size) = entry.size {
-                    write!(out, "\t{size} bytes")?;
+                    write!(out, "	{size} bytes")?;
                 }
                 if entry.likely_secret {
-                    write!(out, "\tlikely secret")?;
+                    write!(out, "	likely secret")?;
                 }
                 writeln!(out)?;
             }
@@ -332,6 +404,14 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
                 "{} files, {} bytes, {} refused",
                 preview.files, preview.bytes, preview.refused
             )?;
+            if truncated {
+                let _ = writeln!(
+                    io::stderr(),
+                    "onedp: showing {} of {} preview entries (pass --all for all entries)",
+                    preview.entries.len(),
+                    total_entries
+                );
+            }
         }
         if preview.refused != 0 {
             return Err(AppError::refused(
@@ -370,39 +450,63 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
                 writeln!(out, "{id}")?;
             }
         }
-        Command::Status => {
+        Command::Status { page } => {
             let head = pipeline.head()?;
+            let cap = page.effective_limit();
+            let mut total: u64 = 0;
+            let mut after_total: u64 = 0;
+            let mut changes = Vec::new();
+            let mut last_path: Option<String> = None;
+            pipeline.diff(head, None, "", None, |p, a, b| {
+                total += 1;
+                if p > page.after.as_str() {
+                    after_total += 1;
+                    if cap.is_none_or(|n| (changes.len() as u32) < n) {
+                        last_path = Some(p.to_owned());
+                        changes.push(record_change(p, a, b));
+                    }
+                }
+            })?;
+            let truncated = (changes.len() as u64) < after_total;
             if json {
-                let mut changes = Vec::new();
-                pipeline.diff(head, None, "", None, |p, a, b| {
-                    changes.push(record_change(p, a, b));
-                })?;
-                write_json(
-                    &mut out,
-                    serde_json::json!({
-                        "head": head,
-                        "clean": changes.is_empty(),
-                        "changes": changes,
-                    }),
-                )?;
+                let mut body = serde_json::json!({
+                    "head": head,
+                    "clean": total == 0,
+                    "total": total,
+                    "truncated": truncated,
+                    "changes": changes,
+                });
+                if truncated {
+                    if let Some(next_after) = last_path {
+                        body["next_after"] = serde_json::json!(next_after);
+                    }
+                }
+                write_json(&mut out, body)?;
             } else {
                 match head {
                     Some(id) => writeln!(out, "Snapshot {id}")?,
                     None => writeln!(out, "No snapshots")?,
                 }
-                let mut write_err = None;
-                let count = pipeline.diff(head, None, "", None, |p, a, b| {
-                    if write_err.is_none() {
-                        if let Err(err) = write_change(&mut out, p, a, b, false) {
-                            write_err = Some(err);
-                        }
-                    }
-                })?;
-                if let Some(err) = write_err {
-                    return Err(err.into());
+                for change in &changes {
+                    write_change(
+                        &mut out,
+                        &change.path,
+                        change.old.as_ref(),
+                        change.new.as_ref(),
+                        false,
+                    )?;
                 }
-                if count == 0 {
+                if total == 0 {
                     writeln!(out, "Working tree clean")?;
+                }
+                if truncated {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "onedp: showing {} of {} changes (pass --all or --after {:?} for more)",
+                        changes.len(),
+                        total,
+                        last_path.as_deref().unwrap_or("")
+                    );
                 }
             }
         }
@@ -462,20 +566,8 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
                 } else {
                     out.write_all(outcome.diff.as_bytes())?;
                 }
-            } else if json {
-                let mut changes = Vec::new();
-                pipeline.diff(resolved_from, to, &page.after, page.limit, |p, a, b| {
-                    changes.push(record_change(p, a, b));
-                })?;
-                write_json(
-                    &mut out,
-                    serde_json::json!({
-                        "from": resolved_from,
-                        "to": to,
-                        "changes": changes,
-                    }),
-                )?;
-            } else {
+            } else if !json && (page.limit.is_some() || page.all) {
+                // Preserve strict streaming bound when --limit is explicitly requested in human mode.
                 let mut write_err = None;
                 pipeline.diff(resolved_from, to, &page.after, page.limit, |p, a, b| {
                     if write_err.is_none() {
@@ -486,6 +578,53 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
                 })?;
                 if let Some(err) = write_err {
                     return Err(err.into());
+                }
+            } else {
+                let cap = page.effective_limit();
+                let mut total: u64 = 0;
+                let mut changes = Vec::new();
+                let mut last_path: Option<String> = None;
+                pipeline.diff(resolved_from, to, &page.after, None, |p, a, b| {
+                    total += 1;
+                    if cap.is_none_or(|n| (changes.len() as u32) < n) {
+                        last_path = Some(p.to_owned());
+                        changes.push(record_change(p, a, b));
+                    }
+                })?;
+                let truncated = (changes.len() as u64) < total;
+                if json {
+                    let mut body = serde_json::json!({
+                        "from": resolved_from,
+                        "to": to,
+                        "total": total,
+                        "truncated": truncated,
+                        "changes": changes,
+                    });
+                    if truncated {
+                        if let Some(next_after) = last_path {
+                            body["next_after"] = serde_json::json!(next_after);
+                        }
+                    }
+                    write_json(&mut out, body)?;
+                } else {
+                    for change in &changes {
+                        write_change(
+                            &mut out,
+                            &change.path,
+                            change.old.as_ref(),
+                            change.new.as_ref(),
+                            true,
+                        )?;
+                    }
+                    if truncated {
+                        let _ = writeln!(
+                            io::stderr(),
+                            "onedp: showing {} of {} changes (pass --all or --after {:?} for more)",
+                            changes.len(),
+                            total,
+                            last_path.as_deref().unwrap_or("")
+                        );
+                    }
                 }
             }
         }

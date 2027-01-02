@@ -1358,9 +1358,13 @@ fn blocked_output_allows_snapshot_and_resumes_the_original_result() {
     }
     run(&root, &["snapshot"]);
     // Leave enough pending output to fill a pipe on both supported platforms.
-    for (i, args) in [vec!["lineage"], vec!["diff", "1", "2"], vec!["diff", "1"]]
-        .into_iter()
-        .enumerate()
+    for (i, args) in [
+        vec!["lineage"],
+        vec!["diff", "1", "2", "--all"],
+        vec!["diff", "1", "--all"],
+    ]
+    .into_iter()
+    .enumerate()
     {
         let expected = run(&root, &args);
         assert!(expected.len() > 256 * 1024);
@@ -3062,4 +3066,87 @@ fn show_rejects_corrupt_stored_bytes() {
     let out = invoke(&root, &["show", "1", "note.txt"]);
     assert!(!out.status.success());
     assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn output_caps_truncate_with_totals_and_never_hide_refusals() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    run(&root, &["snapshot", "-m", "empty"]);
+
+    // Create 115 files plus a refused secret that sorts after the first 100 files.
+    for i in 0..115 {
+        fs::write(root.join(format!("a_{i:03}.txt")), format!("v{i}\n")).unwrap();
+    }
+    fs::write(root.join("z_service_account.json"), "{}").unwrap();
+
+    // Preview defaults to 100 entries, reports full totals, and NEVER hides the refused secret.
+    let prev_out = invoke(&root, &["preview", "--json"]);
+    assert_eq!(prev_out.status.code(), Some(3));
+    let prev: Value = serde_json::from_slice(&prev_out.stdout).unwrap();
+    assert_eq!(prev["truncated"], true);
+    assert_eq!(prev["refused"], 1);
+    assert!(prev["total_entries"].as_u64().unwrap() >= 116);
+    let entries = prev["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 100);
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["path"] == "z_service_account.json" && e["action"] == "refuse"),
+        "refused secret must not be hidden by preview cap"
+    );
+
+    // Preview --all returns every entry.
+    let prev_all_out = invoke(&root, &["preview", "--all", "--json"]);
+    assert_eq!(prev_all_out.status.code(), Some(3));
+    let prev_all: Value = serde_json::from_slice(&prev_all_out.stdout).unwrap();
+    assert_eq!(prev_all["truncated"], false);
+    assert_eq!(
+        prev_all["entries"].as_array().unwrap().len() as u64,
+        prev_all["total_entries"].as_u64().unwrap()
+    );
+
+    fs::remove_file(root.join("z_service_account.json")).unwrap();
+
+    // Status defaults to 100, reports clean=false and full total=115, and supports paging.
+    let st: Value = serde_json::from_str(&run(&root, &["status", "--json"])).unwrap();
+    assert_eq!(st["clean"], false);
+    assert_eq!(st["total"], 115);
+    assert_eq!(st["truncated"], true);
+    assert_eq!(st["changes"].as_array().unwrap().len(), 100);
+    let next_after = st["next_after"].as_str().unwrap().to_owned();
+
+    let st2: Value =
+        serde_json::from_str(&run(&root, &["status", "--after", &next_after, "--json"])).unwrap();
+    assert_eq!(st2["clean"], false);
+    assert_eq!(st2["total"], 115);
+    assert_eq!(st2["truncated"], false);
+    assert_eq!(st2["changes"].as_array().unwrap().len(), 15);
+
+    // Even when --after skips past all entries, clean must still reflect the full tree (false).
+    let st_past: Value =
+        serde_json::from_str(&run(&root, &["status", "--after", "zzz", "--json"])).unwrap();
+    assert_eq!(st_past["clean"], false);
+    assert_eq!(st_past["total"], 115);
+    assert_eq!(st_past["changes"].as_array().unwrap().len(), 0);
+
+    // Status --all returns all 115.
+    let st_all: Value = serde_json::from_str(&run(&root, &["status", "--all", "--json"])).unwrap();
+    assert_eq!(st_all["truncated"], false);
+    assert_eq!(st_all["changes"].as_array().unwrap().len(), 115);
+
+    run(&root, &["snapshot", "-m", "v2"]);
+
+    // Diff defaults to 100 with total=115, truncated=true, and supports --all.
+    let d: Value = serde_json::from_str(&run(&root, &["diff", "1", "2", "--json"])).unwrap();
+    assert_eq!(d["total"], 115);
+    assert_eq!(d["truncated"], true);
+    assert_eq!(d["changes"].as_array().unwrap().len(), 100);
+    assert!(d["next_after"].as_str().is_some());
+
+    let d_all: Value =
+        serde_json::from_str(&run(&root, &["diff", "1", "2", "--all", "--json"])).unwrap();
+    assert_eq!(d_all["total"], 115);
+    assert_eq!(d_all["truncated"], false);
+    assert_eq!(d_all["changes"].as_array().unwrap().len(), 115);
 }
