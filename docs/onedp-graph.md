@@ -12,7 +12,7 @@ for tool-specific inputs and outputs.
 
 ## Trace a metric shift
 
-Start in an empty directory with onedp v0.3.0, a POSIX shell and awk.
+Start in an empty directory with onedp v0.4.0, a POSIX shell and awk.
 This pipeline copies a column of whole numbers and saves their sum.
 In an existing history, use the after IDs from `onedp log` instead of 2 and 4.
 

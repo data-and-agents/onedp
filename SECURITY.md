@@ -11,8 +11,13 @@ sensitive data from attachments and command output.
 ## Handle local data
 
 Keep snapshot databases, restores, and graph output private when they contain
-sensitive data. Snapshots can include Git-ignored files. Keep secrets outside
-the pipeline directory.
+sensitive data. Keep secrets outside the pipeline directory. Review
+`onedp preview` privately before saving. It displays names and sizes.
+Config rules and `.onedpignore` can override Git exclusions. In 0.4.0,
+even explicitly selected likely secrets require `--allow-secret` on the
+saving command. That option covers every selected match, including both
+captures of a run. Filename checks can miss credentials. History retains
+previously saved bytes even after an exclusion is added.
 
 Review the command in `onedp.json` before running `onedp run`. The command runs
 with your permissions and can access files outside the pipeline.

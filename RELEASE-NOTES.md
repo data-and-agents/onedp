@@ -1,19 +1,19 @@
-# onedp v0.3.0 developer preview
+# onedp v0.4.0 developer preview
 
-Compare two saved pipeline runs without rerunning the command or building
-an index. The [worked example](docs/onedp-graph.md#trace-a-metric-shift)
-shows how to inspect a total that doubled while the script stayed unchanged.
+Run `onedp preview` or `onedp preview --json` in an initialized pipeline
+before a save. Review file sizes, selection reasons, pruned directories
+and policy refusals. Preview reads metadata and rules without saving,
+running a command or opening history. Each save rechecks the live tree.
 
-- `graph profile` summarizes a saved CSV or JSON array of objects. Add
-  `--from` to compare rows, inferred types, missing counts and means.
-  Only complete pairs produce deltas. Files are limited to 2 MiB and 64
-  columns, with at most 10,000 records examined.
-- `run --agent NAME --intent TEXT` records optional, unverified declarations
-  in history, lineage and traces. Older runs have no declarations.
-- `graph trace` compares pre-run code and after-run datasets alongside
-  a numeric JSON value selected by pointer. Missing or ambiguous metrics
-  and files over 256 KiB give a null metric delta. Inspect exit codes and
-  file changes for stale results. The selected paths cannot establish cause.
+- **Policy change from 0.3.0** — config includes and ignore negations can
+  select Git-ignored files but no longer authorize likely secrets. Review
+  existing pipelines before running them. Prefer moving secrets outside
+  capture. Only `--allow-secret` on the saving command overrides refusal.
+- Schema 1 adds `graph_warnings` to snapshot and run results and phase,
+  saved ID and child status to run errors when available. Check the result
+  even when the process exits 3. Avoid automatic retries after execution.
+- Existing catalog formats, CLI exit meanings and capture limits are
+  unchanged. See [capture rules and recovery](docs/onedp-local.md).
 
 See [installation](README.md#install-the-cli) for Apple Silicon macOS,
 x86-64 Linux musl, source and agent skill instructions. The macOS binary

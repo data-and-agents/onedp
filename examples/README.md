@@ -1,11 +1,11 @@
 # Trace a saved metric and recover a dataset
 
 From the repository root, use a POSIX shell with Python 3, mktemp, cmp and
-onedp 0.3.0 on PATH. The examples use only the Python standard library.
+onedp 0.4.0 on PATH. The examples use only the Python standard library.
 Install the CLI with Cargo if needed.
 
 ```sh
-cargo install onedp --version '=0.3.0' --locked
+cargo +stable install --path . --locked
 sh examples/replay.sh finance
 sh examples/replay.sh vision
 ```

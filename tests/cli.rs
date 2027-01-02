@@ -1956,6 +1956,7 @@ fn json_parse_errors_use_json_envelope_and_preserve_help_and_version() {
     let (_scratch, root) = fixture();
     for args in [
         &["--json", "snapshot", "--not-a-flag"][..],
+        &["preview", "--not-a-flag", "--json"][..],
         &["snapshot", "--not-a-flag", "--json"][..],
         &["--json"][..],
     ] {
@@ -2082,13 +2083,13 @@ fn secret_gate_blocks_non_ignored_secrets_unless_explicitly_allowed() {
         .unwrap()
         .contains_key("server.key"));
 
-    // Explicit onedp.json include also overrides the gate.
+    // Inclusion selects a path, but cannot authorize a secret.
     fs::write(
         root.join("onedp.json"),
         r#"{"command":[],"include":["server.key"]}"#,
     )
     .unwrap();
-    assert_eq!(run(&root, &["snapshot", "-m", "included"]).trim(), "4");
+    fail(&root, &["snapshot", "-m", "included"], "likely secret");
 }
 
 #[test]
@@ -2441,4 +2442,336 @@ fn duplicate_keys_invalidate_only_the_affected_observation() {
         assert_eq!(report["profiles"]["baseline"]["coverage"], "complete");
         assert!(report["profiles"]["delta"].is_null());
     }
+}
+
+fn preview_entry<'a>(preview: &'a Value, path: &str) -> &'a Value {
+    preview["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["path"] == path)
+        .unwrap_or_else(|| panic!("missing {path}"))
+}
+
+#[test]
+fn preview_explains_selection_and_matches_restored_bytes() {
+    let (scratch, root) = fixture();
+    fail(&root, &["preview"], "no pipeline");
+    assert!(!root.join(".onedp").exists());
+    run(&root, &["init"]);
+    for dir in ["nested", "skip", "sub", ".git/info"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    run(&root.join("nested"), &["init"]);
+    fs::write(root.join("onedp.json"), r#"{"include":["force.tmp","skip/wanted"],"exclude":["*.omit","force.tmp","!rescue.omit"]}"#).unwrap();
+    fs::write(root.join(".git/info/exclude"), "local\n").unwrap();
+    fs::write(root.join(".gitignore"), "*.tmp\n*.omit\nskip/\n").unwrap();
+    fs::write(root.join(".onedpignore"), "*.log\n").unwrap();
+    fs::write(root.join("sub/.onedpignore"), "!keep.log\n").unwrap();
+    fs::write(root.join("sub/.gitignore"), "!keep.tmp\n").unwrap();
+    symlink(&root, root.join("cycle")).unwrap();
+    for path in [
+        "input",
+        "local",
+        "force.tmp",
+        "skip/wanted",
+        "sub/keep.tmp",
+        "sub/keep.log",
+        "sub/drop.log",
+        "drop.tmp",
+        "drop.omit",
+        "rescue.omit",
+        "nested/inside",
+    ] {
+        fs::write(root.join(path), path).unwrap();
+    }
+    let report = lineage(&root.join("sub"), &["preview", "--json"]);
+    assert_eq!(report, lineage(&root, &["--json", "preview"]));
+    assert_eq!(report["schema_version"], 1);
+    let human = run(&root, &["preview"]);
+    for (path, action, reason) in [
+        ("input", "include", "default"),
+        ("force.tmp", "include", "config_include"),
+        ("drop.omit", "exclude", "config_exclude"),
+        ("rescue.omit", "include", "config_exclude_negation"),
+        ("drop.tmp", "exclude", "gitignore"),
+        ("sub/keep.tmp", "include", "gitignore_negation"),
+        ("sub/keep.log", "include", "onedpignore_negation"),
+        ("sub/drop.log", "exclude", "onedpignore"),
+        ("local", "exclude", "git_info_exclude"),
+        ("skip", "prune", "gitignore"),
+        ("nested", "prune", "nested_pipeline"),
+        (".git", "prune", "reserved"),
+        (".onedp", "prune", "reserved"),
+        ("cycle", "exclude", "symlink"),
+    ] {
+        let entry = preview_entry(&report, path);
+        assert_eq!(entry["action"], action, "{path}");
+        assert_eq!(entry["reason"], reason, "{path}");
+        assert!(
+            human.contains(&format!("{action}\t{path:?}\t{reason}")),
+            "{human}"
+        );
+    }
+    assert!(!human.contains("skip/wanted") && !human.contains("nested/inside"));
+    let entries = report["entries"].as_array().unwrap();
+    assert!(entries
+        .windows(2)
+        .all(|w| w[0]["path"].as_str() < w[1]["path"].as_str()));
+    assert_eq!(run(&root, &["snapshot"]), "1\n");
+    let saved = lineage(&root, &["lineage", "1"]);
+    let files = saved["files"].as_object().unwrap();
+    let restored = scratch.path().join("recovered");
+    run(&root, &["restore", "1", "--to", restored.to_str().unwrap()]);
+    let mut total = 0;
+    let mut count = 0;
+    for entry in entries.iter().filter(|e| e["action"] == "include") {
+        let path = entry["path"].as_str().unwrap();
+        let original = fs::read(root.join(path)).unwrap();
+        assert_eq!(fs::read(restored.join(path)).unwrap(), original);
+        assert_eq!(entry["size"], original.len());
+        assert_eq!(files[path]["size"], entry["size"]);
+        total += original.len();
+        count += 1;
+    }
+    assert_eq!(files.len(), count);
+    assert_eq!(report["files"], count);
+    assert_eq!(report["bytes"], total);
+}
+
+#[test]
+fn preview_does_not_write_or_execute_and_capture_rechecks_swapped_paths() {
+    fn inventory(dir: &Path) -> Vec<(PathBuf, std::time::SystemTime, Vec<u8>)> {
+        let mut result = Vec::new();
+        for item in fs::read_dir(dir).unwrap() {
+            let path = item.unwrap().path();
+            let metadata = path.symlink_metadata().unwrap();
+            let bytes = if metadata.is_dir() {
+                result.extend(inventory(&path));
+                Vec::new()
+            } else {
+                fs::read(&path).unwrap()
+            };
+            result.push((path, metadata.modified().unwrap(), bytes));
+        }
+        result.sort();
+        result
+    }
+    let (scratch, root) = fixture();
+    run(&root, &["init", "--graph"]);
+    fs::write(
+        root.join("onedp.json"),
+        r#"{"command":["touch","unexpected"]}"#,
+    )
+    .unwrap();
+    fs::write(root.join("file"), "input").unwrap();
+    fs::create_dir(root.join("dir")).unwrap();
+    fs::write(root.join("dir/input"), "input").unwrap();
+    run(&root, &["snapshot"]);
+    fs::write(root.join(".onedp/packs/pending"), "untouched").unwrap();
+    let original = inventory(scratch.path());
+    let preview = lineage(&root, &["--json", "preview"]);
+    assert_eq!(preview_entry(&preview, "file")["action"], "include");
+    assert_eq!(preview_entry(&preview, "dir/input")["action"], "include");
+    assert_closed_pipe(&root, &["preview", "--json"]);
+    assert_closed_pipe(&root, &["preview"]);
+    assert_eq!(inventory(scratch.path()), original);
+    for name in ["file", "dir"] {
+        let external = scratch.path().join(name);
+        fs::rename(root.join(name), &external).unwrap();
+        symlink(external, root.join(name)).unwrap();
+    }
+    assert_eq!(run(&root, &["snapshot"]), "2\n");
+    let saved = lineage(&root, &["lineage", "2"]);
+    assert!(saved["files"]["file"].is_null() && saved["files"]["dir/input"].is_null());
+}
+
+#[test]
+fn preview_and_capture_require_separate_authorization_for_selected_secrets() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init"]);
+    fs::write(
+        root.join("onedp.json"),
+        r#"{"command":["touch","ran"],"include":[".env"]}"#,
+    )
+    .unwrap();
+    fs::write(root.join(".gitignore"), ".env\n*.key\n*.pem\n").unwrap();
+    fs::write(root.join(".onedpignore"), "!test.key\n").unwrap();
+    for name in [".env", "test.key", "ignored.pem"] {
+        fs::write(root.join(name), "SYNTHETIC_PRIVATE_VALUE").unwrap();
+    }
+    for args in [
+        &["preview", "--json"][..],
+        &["--json", "snapshot"],
+        &["run", "--json"],
+    ] {
+        let out = invoke(&root, args);
+        assert_eq!(out.status.code(), Some(3));
+        for output in [&out.stdout, &out.stderr] {
+            assert!(!String::from_utf8_lossy(output).contains("SYNTHETIC_PRIVATE_VALUE"));
+        }
+        let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(error["error"]["kind"], "refused");
+        if args[0] == "preview" {
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(report["refused"], 2);
+            for name in [".env", "test.key"] {
+                let entry = preview_entry(&report, name);
+                assert_eq!(entry["action"], "refuse");
+                assert_eq!(entry["likely_secret"], true);
+            }
+        } else if args[0] == "run" {
+            assert_eq!(error["error"]["run"]["phase"], "before");
+            assert!(error["error"]["run"]["before"].is_null());
+        }
+    }
+    assert!(!root.join("ran").exists());
+    assert!(run(&root, &["log"]).is_empty());
+    let report = lineage(&root, &["preview", "--json", "--allow-secret"]);
+    assert!(!report.to_string().contains("SYNTHETIC_PRIVATE_VALUE"));
+    assert_eq!(preview_entry(&report, ".env")["action"], "include");
+    assert_eq!(preview_entry(&report, "test.key")["likely_secret"], true);
+    assert_eq!(preview_entry(&report, "ignored.pem")["action"], "exclude");
+    fail(&root, &["snapshot"], "likely secret");
+    run(&root, &["run", "--allow-secret"]);
+    for id in ["1", "2"] {
+        let saved = lineage(&root, &["lineage", id]);
+        assert!(saved["files"][".env"].is_object());
+        assert!(saved["files"]["test.key"].is_object());
+        assert!(saved["files"]["ignored.pem"].is_null());
+    }
+}
+
+#[test]
+fn malformed_policy_diagnostics_do_not_quote_values() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init"]);
+    for config in [
+        r#"{"command":"SYNTHETIC_VALUE"}"#,
+        r#"{"include":["{SYNTHETIC_VALUE"]}"#,
+    ] {
+        fs::write(root.join("onedp.json"), config).unwrap();
+        for command in ["preview", "snapshot", "run"] {
+            let out = invoke(&root, &[command, "--json"]);
+            assert_eq!(out.status.code(), Some(1));
+            assert!(out.stdout.is_empty());
+            assert!(!String::from_utf8_lossy(&out.stderr).contains("SYNTHETIC_VALUE"));
+        }
+    }
+}
+
+#[test]
+fn preview_checks_metadata_limits_and_recovers_without_a_save() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init"]);
+    let overhead = lineage(&root, &["preview", "--json"])["bytes"]
+        .as_u64()
+        .unwrap();
+    let limit = 256 << 20;
+    for n in 0..4 {
+        File::create(root.join(n.to_string()))
+            .unwrap()
+            .set_len(if n == 0 { limit - overhead } else { limit })
+            .unwrap();
+    }
+    assert_eq!(lineage(&root, &["preview", "--json"])["bytes"], 1 << 30);
+    fs::write(root.join("extra"), "x").unwrap();
+    fail(&root, &["preview", "--json"], "1 GiB tree");
+    fs::remove_file(root.join("extra")).unwrap();
+    for n in 0..4 {
+        fs::remove_file(root.join(n.to_string())).unwrap();
+    }
+    File::create(root.join("large"))
+        .unwrap()
+        .set_len(limit + 1)
+        .unwrap();
+    for cmd in ["preview", "snapshot"] {
+        fail(&root, &[cmd, "--json"], "256 MiB");
+    }
+    fs::remove_file(root.join("large")).unwrap();
+    let deep = root.join("x/".repeat(64));
+    fs::create_dir_all(&deep).unwrap();
+    run(&root, &["preview"]);
+    fs::create_dir(deep.join("x")).unwrap();
+    for cmd in ["preview", "snapshot"] {
+        fail(&root, &[cmd], "64 levels");
+    }
+    fs::remove_dir(deep.join("x")).unwrap();
+    assert_eq!(run(&root, &["snapshot"]), "1\n");
+}
+
+#[test]
+fn json_distinguishes_child_failure_from_capture_failure_and_graph_warnings() {
+    let (scratch, root) = fixture();
+    run(&root, &["init", "--graph"]);
+    fs::create_dir(root.join(".onedp/graph.sqlite3")).unwrap();
+    let snapshot = lineage(&root, &["snapshot", "--json"]);
+    assert_eq!(snapshot["graph_warnings"], serde_json::json!([1]));
+    let config = |script: &str| {
+        fs::write(root.join("onedp.json"), serde_json::json!({
+            "command": ["sh", "-c", format!("printf x >> count; printf noise; printf diagnostic >&2; {script}")],
+            "include": ["server.key"]
+        }).to_string()).unwrap()
+    };
+    config("exit 3");
+    let child = invoke(&root, &["--json", "run"]);
+    assert_eq!(child.status.code(), Some(3));
+    let report: Value = serde_json::from_slice(&child.stdout).unwrap();
+    assert_eq!(report["exit_code"], 3);
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["before"], 2);
+    assert_eq!(report["after"], 3);
+    assert_eq!(report["graph_warnings"], serde_json::json!([2, 3]));
+    assert!(String::from_utf8_lossy(&child.stderr).contains("noisediagnostic"));
+    assert_eq!(fs::read(root.join("count")).unwrap(), b"x");
+
+    config("kill -TERM $$");
+    let signal = invoke(&root, &["run", "--json"]);
+    assert_eq!(signal.status.code(), Some(143));
+    let report: Value = serde_json::from_slice(&signal.stdout).unwrap();
+    assert_eq!(report["exit_code"], 143);
+    assert_eq!(report["after"], 5);
+    assert_eq!(fs::read(root.join("count")).unwrap(), b"xx");
+
+    config("printf SYNTHETIC_PRIVATE_VALUE > server.key");
+    let refused = invoke(&root, &["run", "--json"]);
+    assert_eq!(refused.status.code(), Some(3));
+    assert!(refused.stdout.is_empty());
+    let stderr = String::from_utf8(refused.stderr).unwrap();
+    assert!(stderr.contains("noisediagnostic\n"));
+    assert!(!stderr.contains("SYNTHETIC_PRIVATE_VALUE"));
+    let report: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+    assert_eq!(report["error"]["kind"], "refused");
+    let failure = &report["error"]["run"];
+    assert_eq!(failure["phase"], "after");
+    assert_eq!(failure["before"], 6);
+    assert_eq!(failure["exit_code"], 0);
+    assert_eq!(failure["graph_warnings"], serde_json::json!([6]));
+    assert_eq!(fs::read(root.join("count")).unwrap(), b"xxx");
+    assert_eq!(lineage(&root, &["lineage"])["snapshot"]["id"], 6);
+    run(&root, &["restore", "6", "--to", "../before"]);
+    assert_eq!(
+        fs::read(scratch.path().join("before/count")).unwrap(),
+        b"xx"
+    );
+    assert!(!scratch.path().join("before/server.key").exists());
+}
+
+#[test]
+fn json_reports_before_id_on_launch_failure_without_echoing_command() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init"]);
+    fs::write(
+        root.join("onedp.json"),
+        r#"{"command":["./MISSING_PRIVATE_COMMAND"]}"#,
+    )
+    .unwrap();
+    let output = invoke(&root, &["run", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert!(!error.to_string().contains("MISSING_PRIVATE_COMMAND"));
+    assert_eq!(error["error"]["run"]["phase"], "launch");
+    assert_eq!(error["error"]["run"]["before"], 1);
+    assert!(error["error"]["run"]["exit_code"].is_null());
 }

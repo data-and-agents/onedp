@@ -2,6 +2,7 @@ use crate::Result;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use rustix::fs::{fstat, open, openat, statat, AtFlags, Dir, FileType, Mode, OFlags, Stat, CWD};
 use rustix::io::Errno;
+use serde::Serialize;
 use std::{
     fs::File,
     io::Read,
@@ -25,15 +26,30 @@ const REGULAR: OFlags = OFlags::RDONLY
 pub(crate) struct Filter {
     pub exclude: Vec<String>,
     pub include: Vec<String>,
-    pub check_secrets: bool,
     pub allow_secrets: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Action {
+    Include,
+    Exclude,
+    Prune,
+    Refuse,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Entry {
+    pub path: String,
+    pub action: Action,
+    pub reason: &'static str,
+    pub size: Option<u64>,
+    pub likely_secret: bool,
+}
+
 enum Decision {
-    Track,
-    Ignore,
-    ExplicitAllow,
+    Track(&'static str),
+    Ignore(&'static str),
 }
 
 struct Matchers {
@@ -56,45 +72,42 @@ impl Matchers {
     }
 
     fn decide(&self, path: &str, is_dir: bool) -> Decision {
+        use Decision::{Ignore, Track};
         let rel = Path::new(path);
         if let Some(m) = &self.config_include {
             if m.matched(rel, is_dir).is_ignore() {
-                return Decision::ExplicitAllow;
+                return Track("config_include");
             }
         }
-        if let Some(m) = &self.config_exclude {
-            let matched = m.matched(rel, is_dir);
-            if matched.is_ignore() {
-                return Decision::Ignore;
-            }
-            if matched.is_whitelist() {
-                return Decision::Track;
-            }
-        }
-        for m in self.onedpignore.iter().rev() {
-            let matched = m.matched(rel, is_dir);
-            if matched.is_ignore() {
-                return Decision::Ignore;
-            }
-            if matched.is_whitelist() {
-                return Decision::ExplicitAllow;
-            }
-        }
-        for m in self.gitignore.iter().rev() {
-            let matched = m.matched(rel, is_dir);
-            if matched.is_ignore() {
-                return Decision::Ignore;
-            }
-            if matched.is_whitelist() {
-                return Decision::Track;
-            }
-        }
-        if let Some(m) = &self.git_exclude {
-            if m.matched(rel, is_dir).is_ignore() {
-                return Decision::Ignore;
+        for (rules, ignored, negated) in [
+            (
+                self.config_exclude.as_slice(),
+                "config_exclude",
+                "config_exclude_negation",
+            ),
+            (
+                self.onedpignore.as_slice(),
+                "onedpignore",
+                "onedpignore_negation",
+            ),
+            (self.gitignore.as_slice(), "gitignore", "gitignore_negation"),
+            (
+                self.git_exclude.as_slice(),
+                "git_info_exclude",
+                "git_info_exclude_negation",
+            ),
+        ] {
+            for rule in rules.iter().rev() {
+                let matched = rule.matched(rel, is_dir);
+                if matched.is_ignore() {
+                    return Ignore(ignored);
+                }
+                if matched.is_whitelist() {
+                    return Track(negated);
+                }
             }
         }
-        Decision::Track
+        Track("default")
     }
 }
 
@@ -128,9 +141,28 @@ pub(crate) fn visit(
     filter: &Filter,
     mut visit_file: impl FnMut(&str, File, bool) -> Result<()>,
 ) -> Result<()> {
+    scan(root, filter, |entry, opened| {
+        if entry.action == Action::Refuse {
+            return Err(crate::AppError::refused(format!(
+                "refusing to snapshot likely secret {:?}; remove it from capture or explicitly pass --allow-secret",
+                entry.path
+            )).into());
+        }
+        if let Some((file, executable)) = opened {
+            visit_file(&entry.path, file, executable)?;
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn scan(
+    root: &Path,
+    filter: &Filter,
+    mut report: impl FnMut(Entry, Option<(File, bool)>) -> Result<()>,
+) -> Result<()> {
     let dir = directory(root)?;
     let mut matchers = Matchers::new(&dir, filter)?;
-    walk(&dir, "", 0, filter, &mut matchers, &mut visit_file)
+    walk(&dir, "", 0, filter, &mut matchers, &mut report)
 }
 
 fn walk(
@@ -139,7 +171,7 @@ fn walk(
     depth: usize,
     filter: &Filter,
     matchers: &mut Matchers,
-    visit_file: &mut impl FnMut(&str, File, bool) -> Result<()>,
+    report: &mut impl FnMut(Entry, Option<(File, bool)>) -> Result<()>,
 ) -> Result<()> {
     if depth > 64 {
         return Err(format!("directory nesting exceeds 64 levels at {prefix:?}").into());
@@ -157,7 +189,7 @@ fn walk(
         false
     };
 
-    let result = walk_entries(dir, prefix, depth, filter, matchers, visit_file);
+    let result = walk_entries(dir, prefix, depth, filter, matchers, report);
 
     if pushed_onedp {
         matchers.onedpignore.pop();
@@ -174,55 +206,76 @@ fn walk_entries(
     depth: usize,
     filter: &Filter,
     matchers: &mut Matchers,
-    visit_file: &mut impl FnMut(&str, File, bool) -> Result<()>,
+    report: &mut impl FnMut(Entry, Option<(File, bool)>) -> Result<()>,
 ) -> Result<()> {
     for entry in Dir::read_from(dir)? {
         let entry = entry?;
         let name = entry.file_name();
-        if matches!(name.to_bytes(), b"." | b"..") || reserved_bytes(name.to_bytes()) {
+        if matches!(name.to_bytes(), b"." | b"..") {
             continue;
         }
         let observed = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
         let kind = FileType::from_raw_mode(observed.st_mode);
-        if !matches!(kind, FileType::Directory | FileType::RegularFile) {
-            continue;
-        }
-        let name_str = name
-            .to_str()
-            .map_err(|_| "pipeline file names must be UTF-8")?;
+        let is_dir = kind == FileType::Directory;
+        let regular = kind == FileType::RegularFile;
+        let name_str = match name.to_str() {
+            Ok(name) => name,
+            Err(_) if !is_dir && !regular => continue,
+            Err(_) => return Err("pipeline file names must be UTF-8".into()),
+        };
         let path = if prefix.is_empty() {
             name_str.to_owned()
         } else {
             format!("{prefix}/{name_str}")
         };
-        let is_dir = kind == FileType::Directory;
-        let decision = matchers.decide(&path, is_dir);
-        if decision == Decision::Ignore {
-            continue;
-        }
-
-        if is_dir {
-            let child = openat(dir, name, DIRECTORY, Mode::empty())?;
-            verify_open(&child, &observed, &path)?;
-            let relative = Path::new(".");
-            if !marked_at(&child, relative)? && !legacy_at(&child, relative)? {
-                walk(&child, &path, depth + 1, filter, matchers, visit_file)?;
-            }
+        let decision = if reserved(name_str) {
+            Decision::Ignore("reserved")
+        } else if kind == FileType::Symlink {
+            Decision::Ignore("symlink")
+        } else if !regular && !is_dir {
+            Decision::Ignore("non_regular")
         } else {
-            if filter.check_secrets
-                && !filter.allow_secrets
-                && decision != Decision::ExplicitAllow
-                && is_likely_secret(&path)
-            {
-                return Err(crate::AppError::refused(format!(
-                    "refusing to snapshot likely secret {path:?}; add it to .gitignore or .onedpignore, allow it in onedp.json \"include\", or pass --allow-secret"
-                ))
-                .into());
+            matchers.decide(&path, is_dir)
+        };
+        let mut opened = None;
+        let mut size = regular.then_some(observed.st_size as u64);
+        let mut likely_secret = false;
+        let (action, reason) = match decision {
+            Decision::Ignore(reason) if is_dir => (Action::Prune, reason),
+            Decision::Ignore(reason) => (Action::Exclude, reason),
+            Decision::Track(_) if is_dir => {
+                let child = openat(dir, name, DIRECTORY, Mode::empty())?;
+                verify_open(&child, &observed, &path)?;
+                let relative = Path::new(".");
+                if !marked_at(&child, relative)? && !legacy_at(&child, relative)? {
+                    walk(&child, &path, depth + 1, filter, matchers, report)?;
+                    continue;
+                }
+                (Action::Prune, "nested_pipeline")
             }
-            let child = openat(dir, name, REGULAR, Mode::empty())?;
-            let current = verify_open(&child, &observed, &path)?;
-            visit_file(&path, File::from(child), current.st_mode & 0o111 != 0)?;
-        }
+            Decision::Track(reason) => {
+                likely_secret = is_likely_secret(&path);
+                if likely_secret && !filter.allow_secrets {
+                    (Action::Refuse, reason)
+                } else {
+                    let child = openat(dir, name, REGULAR, Mode::empty())?;
+                    let current = verify_open(&child, &observed, &path)?;
+                    size = Some(current.st_size as u64);
+                    opened = Some((File::from(child), current.st_mode & 0o111 != 0));
+                    (Action::Include, reason)
+                }
+            }
+        };
+        report(
+            Entry {
+                path,
+                action,
+                reason,
+                size,
+                likely_secret,
+            },
+            opened,
+        )?;
     }
     Ok(())
 }
@@ -331,7 +384,12 @@ fn load_ignore_file(dir: &OwnedFd, name: &str, anchor: &str) -> Result<Option<Gi
         return Err(format!("ignore file {name:?} exceeds 1 MiB").into());
     }
     let mut text = String::new();
-    File::from(fd).read_to_string(&mut text)?;
+    File::from(fd)
+        .take(MAX_IGNORE_FILE + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_IGNORE_FILE {
+        return Err(format!("ignore file {name:?} exceeds 1 MiB").into());
+    }
     let lines: Vec<String> = text.lines().map(str::to_owned).collect();
     build_patterns(anchor, &lines)
 }
@@ -342,9 +400,15 @@ fn build_patterns(anchor: &str, patterns: &[String]) -> Result<Option<Gitignore>
     }
     let mut builder = GitignoreBuilder::new(anchor);
     for line in patterns {
-        builder.add_line(None, line)?;
+        builder
+            .add_line(None, line)
+            .map_err(|_| "invalid capture pattern in ignore rules or onedp.json")?;
     }
-    Ok(Some(builder.build()?))
+    Ok(Some(
+        builder
+            .build()
+            .map_err(|_| "could not compile capture patterns")?,
+    ))
 }
 
 fn verify_open(fd: impl AsFd, observed: &Stat, path: &str) -> Result<Stat> {
