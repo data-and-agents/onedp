@@ -91,7 +91,7 @@ Start a new session after installing the skill. In Codex, select it with
 
 > Help me use onedp to track changes and recover files in my project.
 
-`onedp skill install` is not in the published 0.4.0 release. Use a build from this source until a later release includes it. Manual installation from the release archive stays available.
+`onedp skill install` is not in the published 0.3.0 release and needs a source build until a later release includes it. Manual installation from the release archive stays available.
 
 ## Preview a capture
 
