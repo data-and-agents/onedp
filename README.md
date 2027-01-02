@@ -87,98 +87,40 @@ Start a new session after installing the skill. In Codex, select it with
 
 ## Preview a capture
 
-In an initialized pipeline, run `onedp preview` before saving or running a
-command. Use `onedp preview --json` for automation. It lists file sizes,
-selection reasons, pruned directories and likely-secret refusals without
-saving data, updating indexes or executing the command. Check for missing
-inputs and unwanted files. Keep the tree quiet. Each save checks it again.
-
-**Upgrading from 0.3.0** — `onedp.json` includes and `.onedpignore` negations
-can bring back Git-ignored files. They no longer authorize likely secrets.
-Move those files outside capture. Only an explicit `--allow-secret` on
-`snapshot` or `run` authorizes them for that invocation. See
-[capture rules and limits](docs/onedp-local.md#preview-and-capture-rules).
+- `onedp preview` checks selection and refusals before capture. Requires
+  0.4.0. [Build from source](#install-from-source) if your published build lacks it.
+- Keep secrets outside the pipeline. Includes and negations cannot authorize
+  likely secrets. [Capture rules and overrides](docs/onedp-local.md#preview-and-capture-rules)
 
 ## Read the evidence and recover data
 
-Run the CLI from the pipeline directory or a subdirectory. The nearest
-initialized pipeline owns the command. `onedp init --graph` enables
-automatic indexing. In a dedicated pipeline, set `onedp.json` to a JSON object
-with a `command` array, such as `{"command":["python3","transform.py"]}`.
-`onedp run` reads that argument vector from the saved before tree and runs it
-in the pipeline root with your permissions. It prints `Snapshot N` after a
-successful run and capture. `onedp snapshot -m "message"` instead saves the
-working tree directly and prints the numeric ID.
+| Command | Action |
+| --- | --- |
+| `onedp log` | Find snapshot IDs. |
+| `onedp diff 1 2` | Compare saved files using your IDs. |
+| `onedp restore 1 --to ../recovered` | Restore to a new path outside any initialized pipeline. |
 
-In a fresh example pipeline, the first successful run saves snapshots 1 and 2.
-Use the IDs from your own history in any other pipeline.
-
-```sh
-onedp log
-onedp lineage 2
-onedp diff 1 2
-onedp graph discover 2
-onedp restore 1 --path biomass.csv --to ../biomass-before.csv
-```
-
-- `lineage` reports saved path digests, the parent ID, and recorded run evidence when available. `diff` reports added, deleted, or modified files, with digests and sizes. Use `status` for live changes since the latest snapshot.
-- `restore` requires a fresh path outside any initialized pipeline. The parent directory must exist. Omit `--path` and supply a fresh directory to recover the full tree. Restore verifies bytes and preserves the owner executable bit.
-- Discovery samples CSV and JSON schemas and reads Parquet schema metadata. Indexed queries report dataset coverage, relationships, and source evidence. Check coverage and truncation before drawing conclusions. See [dataset evidence](docs/onedp-graph.md) and [integrations](docs/onedp-interoperability.md).
-
-[Trace a metric shift](docs/onedp-graph.md#trace-a-metric-shift) in two local
-runs. The example adds one row, raises the mean from 3 to 4 and changes a
-saved total from 6 to 12. Use `graph profile` to compare saved CSV or JSON
-data and `graph trace` to inspect the metric alongside code and run outcomes.
-Optional `onedp run --agent` and `--intent` values record what the caller
-declared. Check coverage and exit codes before drawing conclusions.
+[File recovery](docs/onedp-local.md) · [Dataset evidence](docs/onedp-graph.md)
 
 ## Troubleshoot a run
 
-- **Unknown pipeline or unexpected history.** Check your working directory and the nearest `.onedp`. Use a dedicated directory for each pipeline.
-- **Invalid command or failed process.** Inspect `onedp.json`, `onedp log`, and `onedp status`. Invalid config can prevent capture. A process failure leaves the saved before snapshot and can leave changed working files. Recover into a fresh path before retrying a mutating stage. If the process exits successfully but the after capture fails, inspect the live outputs and capture error before running it again.
-- **Graph warning after a save.** Keep the saved ID, fix the indexing error, and run `onedp graph index SNAPSHOT`. Discovery can also inspect a saved snapshot without an index. Pinned graph queries such as `context` and `changes` require an index.
-- **Unexpected output or missing rows.** Pin the before and after IDs. Restore both versions to fresh paths and compare keys, row counts, and values. Use the file diff and graph to locate evidence. Use the transform logic and explicit checks to explain data-level changes.
+- Wrong history? Check the nearest ancestor with `.onedp`.
+- Run failed? The command may already have run. Check saved IDs and live outputs before retrying.
+- Graph warning? Keep the saved ID. [Rebuild its index](docs/onedp-graph.md#rebuild-the-graph).
+
+<a name="machine-readable-output-and-exit-codes"></a>
+
+Run only trusted commands. They use your permissions. [JSON, exit codes, and recovery](docs/onedp-local.md#automation-and-recovery)
 
 ## Local storage and limits
 
-Keep secrets, logs, virtual environments, and unrelated data outside the
-pipeline directory. Capture respects configured filters, `.onedpignore`,
-`.gitignore` and repository excludes, in that order. It skips symlinks,
-Git metadata, onedp state and nested pipelines.
-Use trusted code and keep credentials out of command arguments and saved files.
+Stop writers before capturing or backing up all of `.onedp`.
 
-New pipelines keep a local SQLite catalog and immutable content packs.
-Identical file bytes share one stored payload within the pipeline. Changed
-files use whole new payloads, so repeated rewrites of large files can grow
-history even with one working copy. Graph indexes add storage. Stop writers
-and back up the whole `.onedp` directory. Capture scans the tree and cannot
-freeze changes. Limits include 256 MiB per file, 1 GiB per tree, and 4 GiB
-per catalog, plus a maximum of 64 directory levels. See [local storage and execution](docs/onedp-local.md).
+| File | Tree | Catalog | Directory depth |
+| --- | --- | --- | --- |
+| 256 MiB | 1 GiB | 4 GiB | 64 levels |
 
-Run lineage records the command, exit success, and observed before and after
-trees. It leaves per-file access, external inputs, and causality unresolved.
-A graph result reflects the available saved evidence. If a source was missing
-or only partly read, check the saved files before drawing conclusions.
+[Storage guide](docs/onedp-local.md#storage-and-limits)
 
-onedp uses [Apache-2.0](LICENSE). See the [project notice](NOTICE),
-[contribution requirements](CONTRIBUTING.md), [security reporting](SECURITY.md),
-and [source provenance](PROVENANCE.md).
-
-## Machine-readable output and exit codes
-
-Pass `--json` before or after a subcommand (`init`, `preview`, `snapshot`, `status`, `log`,
-`diff`, `restore`, `run`) to emit a single JSON object with `"schema_version": 1`
-on stdout. In `--json` mode, `onedp run` redirects the pipeline command's stdout
-to stderr so stdout remains valid JSON, and errors are written as JSON to stderr.
-Require a complete result. A child can exit with the same code as a tool
-error, and a closed stdout pipe exits quietly with code `0`. Check saved IDs,
-`graph_warnings` and [run failure details](docs/onedp-local.md#automation-and-recovery)
-before deciding what to do next.
-
-| Exit code | Meaning |
-| --- | --- |
-| `0` | Success (or broken pipe on stdout) |
-| `1` | Runtime or catalog error |
-| `2` | Invalid arguments or usage error |
-| `3` | Refused by policy (for example, secret gate) |
-| child code | `onedp run` exits with the pipeline command's exit code (`128 + signal` on Unix signal termination) |
+[Apache-2.0](LICENSE) · [Notice](NOTICE) · [Contributing](CONTRIBUTING.md) ·
+[Security](SECURITY.md) · [Provenance](PROVENANCE.md)
