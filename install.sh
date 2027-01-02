@@ -1,8 +1,6 @@
 #!/bin/sh
 # Install the onedp CLI from GitHub release binaries. No Rust or Cargo needed.
 #
-#   curl -fsSL https://raw.githubusercontent.com/data-and-agents/onedp/main/install.sh | sh
-#
 # Options (flags work with "sh -s --", or use the environment variable):
 #   --version VERSION     ONEDP_VERSION       Install this release, e.g. v0.3.0 (default: newest release)
 #   --dir DIR             ONEDP_INSTALL_DIR   Install directory (default: $HOME/.local/bin)
@@ -148,7 +146,15 @@ if [ "$with_skill" = 1 ]; then
     fi
 fi
 
-# Both artifacts are verified. Stage the binary next to its destination, then replace.
+# Both artifacts are verified. Stage every file next to its destination, then replace.
+if [ "$with_skill" = 1 ]; then
+    dest_skill="$skill_dir/SKILL.md"
+    if [ ! -e "$dest_skill" ]; then
+        mkdir -p "$skill_dir" || die "cannot create $skill_dir. Nothing was installed."
+        skill_staged="$skill_dir/.SKILL.md.install.$$"
+        cp "$new_skill" "$skill_staged" || die "cannot write to $skill_dir. Nothing was installed."
+    fi
+fi
 mkdir -p "$install_dir" || die "cannot create $install_dir. Nothing was installed."
 [ ! -d "$install_dir/onedp" ] || die "$install_dir/onedp is a directory. Nothing was installed."
 staged="$install_dir/.onedp.install.$$"
@@ -164,18 +170,14 @@ case ":$PATH:" in
 esac
 
 if [ "$with_skill" = 1 ]; then
-    dest_skill="$skill_dir/SKILL.md"
-    if [ -e "$dest_skill" ]; then
+    if [ -z "$skill_staged" ]; then
         if cmp -s "$new_skill" "$dest_skill"; then
             say "Agent skill already up to date at $dest_skill"
         else
             say "Agent skill at $dest_skill differs from $tag. Left it unchanged; compare it with $base/$skill_archive before replacing it."
         fi
     else
-        mkdir -p "$skill_dir" || die "cannot create $skill_dir. onedp was installed, the skill was not."
-        skill_staged="$skill_dir/.SKILL.md.install.$$"
-        cp "$new_skill" "$skill_staged"
-        mv -f "$skill_staged" "$dest_skill"
+        mv -f "$skill_staged" "$dest_skill" || die "cannot write to $dest_skill. onedp was installed, the skill was not."
         skill_staged=""
         say "Installed agent skill to $dest_skill"
     fi

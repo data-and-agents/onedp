@@ -33,33 +33,46 @@ build provenance. Releases v0.1.0 to v0.3.0 do not include `install.sh` and
 have no provenance attestations. Their `SHA256SUMS` detects damaged downloads
 but does not prove who built the files.
 
-Starting with the first release that includes `install.sh`, download the
-installer from that release tag, not from `main`, and check it before running
-it. Replace `vX.Y.Z` with that release:
+Starting with the first release that includes `install.sh`, install the
+[GitHub CLI](https://cli.github.com/) and sign in with `gh auth login`.
+`gh attestation verify` needs a logged-in `gh`. Replace `vX.Y.Z` with that
+release and paste the whole block. It downloads the installer from that release
+tag into a temporary directory and runs it only if every check passes:
 
 ```sh
+(
+set -eu
 version=vX.Y.Z
+dir="$(mktemp -d)"
+trap 'rm -rf "$dir"' EXIT
+cd "$dir"
 base="https://github.com/data-and-agents/onedp/releases/download/$version"
-curl -fsSLO "$base/install.sh"
-curl -fsSLO "$base/SHA256SUMS"
-gh attestation verify install.sh --repo data-and-agents/onedp \
-  --signer-workflow data-and-agents/onedp/.github/workflows/release.yml
-gh attestation verify SHA256SUMS --repo data-and-agents/onedp \
-  --signer-workflow data-and-agents/onedp/.github/workflows/release.yml
-grep "  install\.sh$" SHA256SUMS > install.sh.sums
-sha256sum -c install.sh.sums   # macOS: shasum -a 256 -c install.sh.sums
+curl -fsSLO "$base/install.sh" -O "$base/SHA256SUMS"
+for file in install.sh SHA256SUMS; do
+  gh attestation verify "$file" --repo data-and-agents/onedp \
+    --signer-workflow data-and-agents/onedp/.github/workflows/release.yml \
+    --source-ref "refs/tags/$version"
+done
+awk '$2 == "install.sh"' SHA256SUMS > install.sh.sums
+[ -s install.sh.sums ]
+if [ "$(uname -s)" = Darwin ]; then
+  shasum -a 256 -c install.sh.sums
+else
+  sha256sum -c install.sh.sums
+fi
 sh install.sh --version "$version"
+)
 ```
 
 The attestations are signed by GitHub's Sigstore issuer for this repository's
 release workflow. They tie `install.sh` and `SHA256SUMS` to the workflow run
-and commit that built them. `SHA256SUMS` then authenticates the CLI and skill
-archives. `gh attestation verify` needs the GitHub CLI.
+and the release tag that built them. `SHA256SUMS` then authenticates the CLI
+and skill archives.
 
 The installer accepts `--version` to pin a release and `--skill` to install
 the matching agent skill. With `--skill`, it downloads and checks both
-archives before replacing the CLI or the skill, and it leaves a differing
-existing skill unchanged.
+archives and stages both files before replacing the CLI or the skill. It leaves
+a differing existing skill unchanged.
 
 </details>
 
