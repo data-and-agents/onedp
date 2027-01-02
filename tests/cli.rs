@@ -3358,3 +3358,42 @@ fn text_above_hard_limit_hints_external_restore_only() {
     );
     assert!(!hint.contains("--max-bytes"));
 }
+
+#[test]
+fn preview_hint_uses_full_tree_and_zero_limit_is_usage() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+    fs::write(root.join("data.csv"), "id\n1\n").unwrap();
+    fs::write(
+        root.join("onedp.json"),
+        "{\"command\":[],\"include\":[\".env\"]}\n",
+    )
+    .unwrap();
+
+    let paged = invoke(
+        &root,
+        &["preview", "--after", "data.csv", "--limit", "1", "--json"],
+    );
+    assert_eq!(paged.status.code(), Some(3));
+    let err: Value = serde_json::from_slice(&paged.stderr).unwrap();
+    let hint = err["error"]["hint"].as_str().unwrap();
+    assert!(hint.contains("winning include"), "hint={hint}");
+    assert!(!hint.contains(".onedpignore"), "hint={hint}");
+
+    for args in [
+        &["preview", "--limit", "0", "--json"][..],
+        &["status", "--limit", "0", "--json"][..],
+        &["diff", "--limit", "0", "--json"][..],
+        &["lineage", "--limit", "0", "--json"][..],
+    ] {
+        let output = invoke(&root, args);
+        assert_eq!(output.status.code(), Some(2), "args={args:?}");
+        let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(err["error"]["reason"], "invalid_usage");
+        assert!(err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--limit must be at least 1"));
+    }
+}

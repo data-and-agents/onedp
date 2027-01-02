@@ -326,6 +326,13 @@ fn write_json(out: &mut impl Write, body: impl Serialize) -> Result<()> {
     Ok(())
 }
 
+fn reject_zero_limit(limit: Option<u32>) -> Result<()> {
+    if limit == Some(0) {
+        return Err(AppError::usage("--limit must be at least 1").into());
+    }
+    Ok(())
+}
+
 fn execute(command: Command, json: bool) -> Result<ExitCode> {
     let cwd = env::current_dir()?.canonicalize()?;
     let mut out = io::stdout().lock();
@@ -348,8 +355,13 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
         all,
     } = command
     {
+        reject_zero_limit(limit)?;
         let mut preview = Pipeline::preview(&cwd, allow_secret)?;
         let total_entries = preview.entries.len();
+        let config_include_refusal = preview
+            .entries
+            .iter()
+            .any(|entry| entry.action == tree::Action::Refuse && entry.reason == "config_include");
         preview
             .entries
             .retain(|entry| entry.path.as_str() > after.as_str());
@@ -436,10 +448,7 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
                 ErrorReason::LikelySecret,
                 "capture would refuse likely secrets; review the preview and remove them from capture",
                 Some(
-                    if preview
-                        .entries
-                        .iter()
-                        .any(|entry| entry.action == tree::Action::Refuse && entry.reason == "config_include")
+                    if config_include_refusal
                     {
                         "Inspect the winning include in onedp.json or move the file outside the pipeline.".into()
                     } else {
@@ -479,6 +488,7 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
             }
         }
         Command::Status { page } => {
+            reject_zero_limit(page.limit)?;
             let head = pipeline.head()?;
             let cap = page.effective_limit();
             let mut total: u64 = 0;
@@ -584,6 +594,7 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
             max_bytes,
             allow_secret,
         } => {
+            reject_zero_limit(page.limit)?;
             let resolved_from = from.or(pipeline.head()?);
             if text {
                 let path = path.expect("clap requires --path with --text");
@@ -673,6 +684,7 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
             }
         }
         Command::Lineage { snapshot, page } => {
+            reject_zero_limit(page.limit)?;
             pipeline.lineage(snapshot, &page.after, page.limit, out)?
         }
         Command::Run {
