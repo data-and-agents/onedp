@@ -3065,6 +3065,136 @@ fn show_rejects_corrupt_stored_bytes() {
 }
 
 #[test]
+fn output_caps_truncate_with_totals_and_never_hide_refusals() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    run(&root, &["snapshot", "-m", "empty"]);
+
+    // Create 115 files plus a refused secret that sorts after the first 100 files.
+    for i in 0..115 {
+        fs::write(root.join(format!("a_{i:03}.txt")), format!("v{i}\n")).unwrap();
+    }
+    fs::write(root.join("z_service_account.json"), "{}").unwrap();
+
+    // Preview defaults to the full schema-1 listing. --limit is opt-in and never hides refusals.
+    let prev_default = invoke(&root, &["preview", "--json"]);
+    assert_eq!(prev_default.status.code(), Some(3));
+    let prev_default: Value = serde_json::from_slice(&prev_default.stdout).unwrap();
+    assert_eq!(prev_default["truncated"], false);
+    assert_eq!(
+        prev_default["entries"].as_array().unwrap().len() as u64,
+        prev_default["total_entries"].as_u64().unwrap()
+    );
+
+    let prev_out = invoke(&root, &["preview", "--limit", "100", "--json"]);
+    assert_eq!(prev_out.status.code(), Some(3));
+    let prev: Value = serde_json::from_slice(&prev_out.stdout).unwrap();
+    assert_eq!(prev["truncated"], true);
+    assert_eq!(prev["refused"], 1);
+    assert!(prev["total_entries"].as_u64().unwrap() >= 116);
+    let entries = prev["entries"].as_array().unwrap();
+    assert!(entries.len() >= 100);
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["path"] == "z_service_account.json" && e["action"] == "refuse"),
+        "refused secret must not be hidden by preview cap"
+    );
+    let next_after = prev["next_after"].as_str().unwrap().to_owned();
+    let page2 = invoke(
+        &root,
+        &[
+            "preview",
+            "--limit",
+            "100",
+            "--after",
+            &next_after,
+            "--json",
+        ],
+    );
+    assert_eq!(page2.status.code(), Some(3));
+    let page2: Value = serde_json::from_slice(&page2.stdout).unwrap();
+    let page2_entries = page2["entries"].as_array().unwrap();
+    assert!(!page2_entries.is_empty());
+    assert!(page2_entries
+        .iter()
+        .all(|e| e["path"].as_str().unwrap() > next_after.as_str()));
+    assert!(
+        page2_entries
+            .iter()
+            .any(|e| e["path"] == "z_service_account.json" && e["action"] == "refuse"),
+        "second preview page must still include the refused secret"
+    );
+
+    // Preview without --limit returns every entry.
+    let prev_all_out = invoke(&root, &["preview", "--json"]);
+    assert_eq!(prev_all_out.status.code(), Some(3));
+    let prev_all: Value = serde_json::from_slice(&prev_all_out.stdout).unwrap();
+    assert_eq!(prev_all["truncated"], false);
+    assert_eq!(
+        prev_all["entries"].as_array().unwrap().len() as u64,
+        prev_all["total_entries"].as_u64().unwrap()
+    );
+
+    fs::remove_file(root.join("z_service_account.json")).unwrap();
+
+    // Status defaults to the full change list. --limit opts into the cap.
+    let st_default: Value = serde_json::from_str(&run(&root, &["status", "--json"])).unwrap();
+    assert_eq!(st_default["truncated"], false);
+    assert_eq!(st_default["changes"].as_array().unwrap().len(), 115);
+
+    let st: Value =
+        serde_json::from_str(&run(&root, &["status", "--limit", "100", "--json"])).unwrap();
+    assert_eq!(st["clean"], false);
+    assert_eq!(st["total"], 115);
+    assert_eq!(st["truncated"], true);
+    assert_eq!(st["changes"].as_array().unwrap().len(), 100);
+    let next_after = st["next_after"].as_str().unwrap().to_owned();
+
+    let st2: Value = serde_json::from_str(&run(
+        &root,
+        &["status", "--limit", "100", "--after", &next_after, "--json"],
+    ))
+    .unwrap();
+    assert_eq!(st2["clean"], false);
+    assert_eq!(st2["total"], 115);
+    assert_eq!(st2["truncated"], false);
+    assert_eq!(st2["changes"].as_array().unwrap().len(), 15);
+
+    // Even when --after skips past all entries, clean must still reflect the full tree (false).
+    let st_past: Value =
+        serde_json::from_str(&run(&root, &["status", "--after", "zzz", "--json"])).unwrap();
+    assert_eq!(st_past["clean"], false);
+    assert_eq!(st_past["total"], 115);
+    assert_eq!(st_past["changes"].as_array().unwrap().len(), 0);
+
+    // Status without --limit returns all 115.
+    let st_all: Value = serde_json::from_str(&run(&root, &["status", "--json"])).unwrap();
+    assert_eq!(st_all["truncated"], false);
+    assert_eq!(st_all["changes"].as_array().unwrap().len(), 115);
+
+    run(&root, &["snapshot", "-m", "v2"]);
+
+    // Diff defaults to every change. --limit opts into the cap.
+    let d_default: Value =
+        serde_json::from_str(&run(&root, &["diff", "1", "2", "--json"])).unwrap();
+    assert_eq!(d_default["truncated"], false);
+    assert_eq!(d_default["changes"].as_array().unwrap().len(), 115);
+
+    let d: Value =
+        serde_json::from_str(&run(&root, &["diff", "1", "2", "--limit", "100", "--json"])).unwrap();
+    assert_eq!(d["total"], 115);
+    assert_eq!(d["truncated"], true);
+    assert_eq!(d["changes"].as_array().unwrap().len(), 100);
+    assert!(d["next_after"].as_str().is_some());
+
+    let d_all: Value = serde_json::from_str(&run(&root, &["diff", "1", "2", "--json"])).unwrap();
+    assert_eq!(d_all["total"], 115);
+    assert_eq!(d_all["truncated"], false);
+    assert_eq!(d_all["changes"].as_array().unwrap().len(), 115);
+}
+
+#[test]
 fn text_diff_worst_case_stays_within_memory_limit() {
     let (_scratch, root) = fixture();
     run(&root, &["init", "--no-graph"]);
@@ -3222,6 +3352,77 @@ fn text_above_hard_limit_hints_external_restore_only() {
         "Restore the file to a fresh path outside the pipeline."
     );
     assert!(!hint.contains("--max-bytes"));
+}
+
+#[test]
+fn preview_hint_uses_full_tree_and_zero_limit_returns_no_entries() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+    fs::write(root.join("data.csv"), "id\n1\n").unwrap();
+    fs::write(
+        root.join("onedp.json"),
+        "{\"command\":[],\"include\":[\".env\"]}\n",
+    )
+    .unwrap();
+
+    let paged = invoke(
+        &root,
+        &["preview", "--after", "data.csv", "--limit", "1", "--json"],
+    );
+    assert_eq!(paged.status.code(), Some(3));
+    let err: Value = serde_json::from_slice(&paged.stderr).unwrap();
+    let hint = err["error"]["hint"].as_str().unwrap();
+    assert!(hint.contains("winning include"), "hint={hint}");
+    assert!(!hint.contains(".onedpignore"), "hint={hint}");
+
+    run(&root, &["snapshot", "--allow-secret", "-m", "v1"]);
+    fs::write(root.join("data.csv"), "id\n2\n").unwrap();
+    fs::write(root.join("notes.txt"), "n\n").unwrap();
+    // --limit 0 is accepted, as it was for diff and lineage before caps existed.
+    // It returns no limited entries and exits 0 unless a refusal applies.
+    let d0: Value = serde_json::from_str(&run(&root, &["diff", "--limit", "0", "--json"])).unwrap();
+    assert_eq!(d0["changes"].as_array().unwrap().len(), 0);
+    let lineage0 = run(&root, &["lineage", "--limit", "0"]);
+    assert!(lineage0.contains("\"files\":{}"), "lineage0={lineage0}");
+
+    // When entries remain, a zero page is truncated and next_after repeats the
+    // input cursor, so a caller can resume there with a positive limit.
+    for (args, cursor) in [
+        (&["status", "--limit", "0", "--json"][..], ""),
+        (
+            &["status", "--after", "data.csv", "--limit", "0", "--json"][..],
+            "data.csv",
+        ),
+        (&["diff", "--limit", "0", "--json"][..], ""),
+    ] {
+        let page: Value = serde_json::from_str(&run(&root, args)).unwrap();
+        assert_eq!(
+            page["changes"].as_array().unwrap().len(),
+            0,
+            "args={args:?}"
+        );
+        assert_eq!(page["truncated"], true, "args={args:?}");
+        assert_eq!(page["next_after"], cursor, "args={args:?}");
+    }
+    let resumed: Value = serde_json::from_str(&run(
+        &root,
+        &["status", "--after", "data.csv", "--limit", "1", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(resumed["changes"].as_array().unwrap().len(), 1);
+
+    let preview0 = invoke(&root, &["preview", "--limit", "0", "--json"]);
+    assert_eq!(preview0.status.code(), Some(3));
+    let page: Value = serde_json::from_slice(&preview0.stdout).unwrap();
+    let entries = page["entries"].as_array().unwrap();
+    assert!(
+        entries.iter().all(|e| e["action"] == "refuse"),
+        "zero preview page must list only refusals: {page}"
+    );
+    assert!(entries.iter().any(|e| e["path"] == ".env"));
+    assert_eq!(page["truncated"], true);
+    assert_eq!(page["next_after"], "");
 }
 #[test]
 fn oversized_working_file_in_text_diff_hints_inspect_not_restore() {
