@@ -2775,3 +2775,21 @@ fn json_reports_before_id_on_launch_failure_without_echoing_command() {
     assert_eq!(error["error"]["run"]["before"], 1);
     assert!(error["error"]["run"]["exit_code"].is_null());
 }
+
+#[test]
+fn tabular_context_explains_empty_coco_projection() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--graph"]);
+    fs::write(root.join("orders.csv"), "id,total\n1,4\n").unwrap();
+    fs::write(root.join("manifest.json"), DBT_MANIFEST).unwrap();
+    run(&root, &["snapshot"]);
+    let context = graph(&root, &["context", "1"]);
+    assert_eq!(context["config_status"], "missing");
+    assert_eq!(context["datasets"]["items"], serde_json::json!([]));
+    assert_eq!(context["entities"]["items"], serde_json::json!([]));
+    assert_eq!(context["discovery"]["other_candidates"], 1);
+    assert_eq!(context["interoperability"]["entities"], 3);
+    assert_eq!(context["coverage"]["legacy_dataset_scope"], "coco");
+    assert_eq!(context["coverage"]["coco_config"], "missing");
+    assert_eq!(context["coverage"]["schema_candidates"], 1);
+}

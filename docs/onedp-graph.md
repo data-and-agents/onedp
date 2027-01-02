@@ -97,3 +97,20 @@ install the CLI and skill. In Codex, select `$onedp` in a new session.
 You can also ask for help directly.
 
 > Compare two saved versions of my onedp dataset. Show what changed and tell me where the evidence is incomplete.
+
+## COCO configuration and context
+
+The existing dataset and entity lists in `graph context` cover COCO. Use
+`graph discover` for saved file schemas and `graph interop` for dbt and
+OpenLineage. Use `graph profile` and `graph trace` for on-demand comparisons.
+
+`config_status: missing` means the snapshot has no `onedp-graph.json`.
+A tabular project can have schema and interoperability evidence without
+that file. A COCO project can declare its annotation JSON and image root:
+
+```json
+{"datasets":[{"id":"images","annotations":"instances.json","images":"images"}]}
+```
+
+A configured mapping can appear in discovery before the annotation source
+has been validated. Check the annotation source status in context.
