@@ -42,6 +42,21 @@ fn fixture() -> (TempDir, PathBuf) {
 }
 
 // These SQL corruption cases target the row-per-path format explicitly.
+fn init_v1(root: &Path) {
+    let state = root.join(".onedp");
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let db = rusqlite::Connection::open(state.join("history.sqlite3")).unwrap();
+    db.execute_batch(
+        "PRAGMA user_version=1;
+        CREATE TABLE snapshots(id INTEGER PRIMARY KEY,parent INTEGER REFERENCES snapshots(id),created_at INTEGER NOT NULL,message TEXT NOT NULL,run TEXT);
+        CREATE TABLE objects(id INTEGER PRIMARY KEY,digest TEXT UNIQUE NOT NULL,content BLOB NOT NULL);
+        CREATE TABLE files(snapshot INTEGER NOT NULL REFERENCES snapshots(id),path TEXT NOT NULL,object INTEGER NOT NULL REFERENCES objects(id),size INTEGER NOT NULL,executable INTEGER NOT NULL,PRIMARY KEY(snapshot,path));",
+    )
+    .unwrap();
+    run(root, &["init", "--no-graph"]);
+}
+
 fn init_v2(root: &Path) {
     run(root, &["init"]);
     let db = rusqlite::Connection::open(root.join(".onedp/history.sqlite3")).unwrap();
@@ -2935,4 +2950,116 @@ fn json_errors_emit_specific_reasons_and_safe_hints() {
         "invalid_config",
         false,
     );
+}
+
+#[test]
+fn show_and_text_diff_verify_bytes_across_formats_and_enforce_guards() {
+    // Test formats 1 (legacy), 2 (packs), and 3 (merkle + packs).
+    for format in [1, 2, 3] {
+        let (_scratch, root) = fixture();
+        match format {
+            1 => init_v1(&root),
+            2 => init_v2(&root),
+            _ => {
+                run(&root, &["init", "--no-graph"]);
+            }
+        }
+        fs::write(root.join("process.py"), "x = 1\ny = 2\n").unwrap();
+        fs::write(root.join("bin.dat"), b"\x00\x01\x02").unwrap();
+        fs::write(root.join("big.txt"), "a".repeat(200)).unwrap();
+        fs::write(root.join(".env"), "TOKEN=abc\n").unwrap();
+        run(&root, &["snapshot", "--allow-secret", "-m", "v1"]);
+
+        // Human show
+        let shown = run(&root, &["show", "1", "process.py"]);
+        assert_eq!(shown, "x = 1\ny = 2\n", "format={format}");
+
+        // JSON show
+        let shown_json: Value =
+            serde_json::from_str(&run(&root, &["show", "1", "process.py", "--json"])).unwrap();
+        assert_eq!(shown_json["schema_version"], 1);
+        assert_eq!(shown_json["snapshot"], 1);
+        assert_eq!(shown_json["path"], "process.py");
+        assert_eq!(shown_json["content"], "x = 1\ny = 2\n");
+
+        // Secret refused by default, allowed with --allow-secret
+        let secret_out = invoke(&root, &["show", "1", ".env", "--json"]);
+        assert_eq!(secret_out.status.code(), Some(3));
+        let secret_err: Value = serde_json::from_slice(&secret_out.stderr).unwrap();
+        assert_eq!(secret_err["error"]["reason"], "likely_secret");
+        assert!(!secret_err["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("--allow-secret"));
+        assert_eq!(
+            run(&root, &["show", "1", ".env", "--allow-secret"]),
+            "TOKEN=abc\n"
+        );
+
+        // Binary refused
+        let bin_out = invoke(&root, &["show", "1", "bin.dat", "--json"]);
+        assert_eq!(bin_out.status.code(), Some(1));
+        let bin_err: Value = serde_json::from_slice(&bin_out.stderr).unwrap();
+        assert_eq!(bin_err["error"]["reason"], "binary_file");
+
+        // Oversized refused
+        let big_out = invoke(
+            &root,
+            &["show", "1", "big.txt", "--max-bytes", "64", "--json"],
+        );
+        assert_eq!(big_out.status.code(), Some(1));
+        let big_err: Value = serde_json::from_slice(&big_out.stderr).unwrap();
+        assert_eq!(big_err["error"]["reason"], "file_too_large");
+
+        // Missing file
+        let miss_out = invoke(&root, &["show", "1", "missing.py", "--json"]);
+        assert_eq!(miss_out.status.code(), Some(1));
+        let miss_err: Value = serde_json::from_slice(&miss_out.stderr).unwrap();
+        assert_eq!(miss_err["error"]["reason"], "file_not_found");
+
+        // Text diff between snapshots and against working tree
+        fs::write(root.join("process.py"), "x = 1\ny = 3\n").unwrap();
+        let live_diff = run(&root, &["diff", "--text", "--path", "process.py"]);
+        assert!(live_diff.contains("-y = 2\n"));
+        assert!(live_diff.contains("+y = 3\n"));
+
+        fs::write(root.join("added.txt"), "hello\n").unwrap();
+        run(&root, &["snapshot", "--allow-secret", "-m", "v2"]);
+        let snap_diff: Value = serde_json::from_str(&run(
+            &root,
+            &["diff", "1", "2", "--text", "--path", "process.py", "--json"],
+        ))
+        .unwrap();
+        assert_eq!(snap_diff["kind"], "modified");
+        assert!(snap_diff["diff"].as_str().unwrap().contains("+y = 3\n"));
+
+        let add_diff: Value = serde_json::from_str(&run(
+            &root,
+            &["diff", "1", "2", "--text", "--path", "added.txt", "--json"],
+        ))
+        .unwrap();
+        assert_eq!(add_diff["kind"], "added");
+        assert!(add_diff["diff"].as_str().unwrap().contains("+hello\n"));
+
+        // Secret refused in diff --text too
+        let diff_secret = invoke(
+            &root,
+            &["diff", "1", "2", "--text", "--path", ".env", "--json"],
+        );
+        assert_eq!(diff_secret.status.code(), Some(3));
+    }
+}
+
+#[test]
+fn show_rejects_corrupt_stored_bytes() {
+    let (_scratch, root) = fixture();
+    init_v1(&root);
+    fs::write(root.join("note.txt"), "good\n").unwrap();
+    run(&root, &["snapshot", "-m", "v1"]);
+    let db = rusqlite::Connection::open(root.join(".onedp/history.sqlite3")).unwrap();
+    db.execute("UPDATE objects SET content = CAST('evil\n' AS BLOB)", [])
+        .unwrap();
+    let out = invoke(&root, &["show", "1", "note.txt"]);
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
 }
