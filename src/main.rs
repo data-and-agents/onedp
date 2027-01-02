@@ -18,7 +18,6 @@ mod tree;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const JSON_SCHEMA_VERSION: u32 = 1;
-const DEFAULT_OUTPUT_LIMIT: u32 = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -176,10 +175,13 @@ enum Command {
         /// Simulate allowing likely secrets for this preview only.
         #[arg(long)]
         allow_secret: bool,
-        /// Maximum number of entries to print (defaults to 100; refusals are never hidden).
+        /// Start strictly after this logical path (in UTF-8 byte order).
+        #[arg(long, default_value = "")]
+        after: String,
+        /// Maximum number of entries to print. Omit to return every entry. Refusals are never hidden.
         #[arg(long, conflicts_with = "all")]
         limit: Option<u32>,
-        /// Print all preview entries without the default cap.
+        /// Print all preview entries.
         #[arg(long)]
         all: bool,
     },
@@ -279,7 +281,7 @@ struct OutputPage {
     /// Start strictly after this logical path (in UTF-8 byte order).
     #[arg(long, default_value = "")]
     after: String,
-    /// Maximum number of entries to print (defaults to 100).
+    /// Maximum number of entries to print. Omit to return every entry.
     #[arg(long, conflicts_with = "all")]
     limit: Option<u32>,
     /// Print all entries without the default cap.
@@ -292,7 +294,7 @@ impl OutputPage {
         if self.all {
             None
         } else {
-            Some(self.limit.unwrap_or(DEFAULT_OUTPUT_LIMIT))
+            self.limit
         }
     }
 }
@@ -341,28 +343,41 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
 
     if let Command::Preview {
         allow_secret,
+        after,
         limit,
         all,
     } = command
     {
         let mut preview = Pipeline::preview(&cwd, allow_secret)?;
         let total_entries = preview.entries.len();
-        let cap = if all {
-            None
-        } else {
-            Some(limit.unwrap_or(DEFAULT_OUTPUT_LIMIT) as usize)
-        };
+        preview
+            .entries
+            .retain(|entry| entry.path.as_str() > after.as_str());
+        let candidates = preview.entries.len();
+        let cap = if all { None } else { limit.map(|n| n as usize) };
+        let mut next_after = None;
         let truncated = if let Some(cap) = cap {
-            if preview.entries.len() > cap {
-                let (mut refused, others): (Vec<_>, Vec<_>) = preview
+            if candidates > cap && cap > 0 {
+                let window_end = preview.entries[cap - 1].path.clone();
+                let mut kept = Vec::new();
+                for (index, entry) in preview.entries.into_iter().enumerate() {
+                    if index < cap || entry.action == tree::Action::Refuse {
+                        kept.push(entry);
+                    }
+                }
+                let truncated = kept.len() < candidates;
+                preview.entries = kept;
+                next_after = Some(window_end);
+                truncated
+            } else if cap == 0 && candidates > 0 {
+                let kept: Vec<_> = preview
                     .entries
                     .into_iter()
-                    .partition(|e| e.action == tree::Action::Refuse);
-                let remaining = cap.saturating_sub(refused.len());
-                refused.extend(others.into_iter().take(remaining));
-                refused.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-                preview.entries = refused;
-                preview.entries.len() < total_entries
+                    .filter(|entry| entry.action == tree::Action::Refuse)
+                    .collect();
+                let truncated = kept.len() < candidates;
+                preview.entries = kept;
+                truncated
             } else {
                 false
             }
@@ -370,18 +385,21 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
             false
         };
         if json {
-            write_json(
-                &mut out,
-                serde_json::json!({
-                    "entries": preview.entries,
-                    "files": preview.files,
-                    "bytes": preview.bytes,
-                    "refused": preview.refused,
-                    "allow_secret": preview.allow_secret,
-                    "total_entries": total_entries,
-                    "truncated": truncated,
-                }),
-            )?;
+            let mut body = serde_json::json!({
+                "entries": preview.entries,
+                "files": preview.files,
+                "bytes": preview.bytes,
+                "refused": preview.refused,
+                "allow_secret": preview.allow_secret,
+                "total_entries": total_entries,
+                "truncated": truncated,
+            });
+            if truncated {
+                if let Some(next_after) = next_after {
+                    body["next_after"] = serde_json::json!(next_after);
+                }
+            }
+            write_json(&mut out, body)?;
         } else {
             for entry in &preview.entries {
                 let action = match entry.action {
