@@ -964,10 +964,14 @@ impl Pipeline {
                     "path {path:?} ({} bytes) exceeds text limit of {max_bytes} bytes",
                     version.size
                 ),
-                Some(format!(
-                    "Pass --max-bytes {} (up to {HARD_TEXT_MAX_BYTES}) or use onedp restore.",
-                    version.size.min(HARD_TEXT_MAX_BYTES)
-                )),
+                Some(if version.size > HARD_TEXT_MAX_BYTES {
+                    "Restore the file to a fresh path outside the pipeline.".into()
+                } else {
+                    format!(
+                        "Pass --max-bytes {} (up to {HARD_TEXT_MAX_BYTES}) or use onedp restore.",
+                        version.size.min(HARD_TEXT_MAX_BYTES)
+                    )
+                }),
             )
             .into());
         }
@@ -979,22 +983,9 @@ impl Pipeline {
     }
 
     fn read_working_text(&self, path: &str, max_bytes: u64) -> Result<Option<SavedText>> {
-        let full = self.root.join(path);
-        let meta = match fs::symlink_metadata(&full) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err.into()),
-        };
-        if !meta.is_file() {
+        let Some(file) = tree::open_working_file(&self.root, path)? else {
             return Ok(None);
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(
-                rustix::fs::OFlags::NOFOLLOW.bits() as i32
-                    | rustix::fs::OFlags::NONBLOCK.bits() as i32,
-            )
-            .open(&full)?;
+        };
         let fmeta = file.metadata()?;
         if !fmeta.is_file() {
             return Ok(None);
@@ -1003,10 +994,14 @@ impl Pipeline {
             return Err(crate::AppError::error(
                 crate::ErrorReason::FileTooLarge,
                 format!("path {path:?} ({} bytes) exceeds text limit of {max_bytes} bytes", fmeta.len()),
-                Some(format!(
-                    "Pass --max-bytes {} (up to {HARD_TEXT_MAX_BYTES}) or inspect the file directly.",
-                    fmeta.len().min(HARD_TEXT_MAX_BYTES)
-                )),
+                Some(if fmeta.len() > HARD_TEXT_MAX_BYTES {
+                    "Restore the file to a fresh path outside the pipeline.".into()
+                } else {
+                    format!(
+                        "Pass --max-bytes {} (up to {HARD_TEXT_MAX_BYTES}) or inspect the file directly.",
+                        fmeta.len().min(HARD_TEXT_MAX_BYTES)
+                    )
+                }),
             )
             .into());
         }

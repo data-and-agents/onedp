@@ -449,3 +449,50 @@ fn legacy_at(dir: impl AsFd, path: &Path) -> Result<bool> {
             && kind_at(&dir, &path.join("objects"))? == Some(FileType::Directory),
     )
 }
+
+/// Open a pipeline-relative regular file without following symlinks in any component.
+/// Returns None when the path is missing, not a regular file, or inside a nested pipeline.
+pub(crate) fn open_working_file(root: &Path, path: &str) -> Result<Option<File>> {
+    if !valid_path(path) {
+        return Err("invalid logical path".into());
+    }
+    let mut dir = directory(root)?;
+    let mut parts = path.split('/').peekable();
+    while let Some(name) = parts.next() {
+        let last = parts.peek().is_none();
+        if last {
+            let observed = match statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => stat,
+                Err(Errno::NOENT) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            if FileType::from_raw_mode(observed.st_mode) != FileType::RegularFile {
+                return Ok(None);
+            }
+            let fd = match openat(&dir, name, REGULAR, Mode::empty()) {
+                Ok(fd) => fd,
+                Err(Errno::NOENT) | Err(Errno::LOOP) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            return Ok(Some(File::from(fd)));
+        }
+        let observed = match statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if FileType::from_raw_mode(observed.st_mode) != FileType::Directory {
+            return Ok(None);
+        }
+        let child = match openat(&dir, name, DIRECTORY, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) | Err(Errno::LOOP) | Err(Errno::NOTDIR) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if marked_at(&child, Path::new("."))? || legacy_at(&child, Path::new("."))? {
+            return Ok(None);
+        }
+        dir = child;
+    }
+    Ok(None)
+}
