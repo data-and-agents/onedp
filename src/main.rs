@@ -180,12 +180,9 @@ enum Command {
         /// Start strictly after this logical path (in UTF-8 byte order).
         #[arg(long, default_value = "")]
         after: String,
-        /// Maximum number of entries to print. Omit to return every entry. Refusals are never hidden.
-        #[arg(long, conflicts_with = "all")]
-        limit: Option<u32>,
-        /// Print all preview entries.
+        /// Maximum number of entries to print. Omit to return every entry. 0 returns none. Refusals are never hidden.
         #[arg(long)]
-        all: bool,
+        limit: Option<u32>,
     },
     /// Save the current pipeline files and update the graph if enabled.
     Snapshot {
@@ -295,7 +292,7 @@ struct Page {
     /// Start strictly after this logical path (in UTF-8 byte order).
     #[arg(long, default_value = "")]
     after: String,
-    /// Maximum number of entries to print.
+    /// Maximum number of entries to print. Omit to return every entry. 0 returns none.
     #[arg(long)]
     limit: Option<u32>,
 }
@@ -305,22 +302,9 @@ struct OutputPage {
     /// Start strictly after this logical path (in UTF-8 byte order).
     #[arg(long, default_value = "")]
     after: String,
-    /// Maximum number of entries to print. Omit to return every entry.
-    #[arg(long, conflicts_with = "all")]
-    limit: Option<u32>,
-    /// Print all entries without the default cap.
+    /// Maximum number of entries to print. Omit to return every entry. 0 returns none.
     #[arg(long)]
-    all: bool,
-}
-
-impl OutputPage {
-    fn effective_limit(&self) -> Option<u32> {
-        if self.all {
-            None
-        } else {
-            self.limit
-        }
-    }
+    limit: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -347,13 +331,6 @@ fn write_json(out: &mut impl Write, body: impl Serialize) -> Result<()> {
         },
     )?;
     writeln!(out)?;
-    Ok(())
-}
-
-fn reject_zero_limit(limit: Option<u32>) -> Result<()> {
-    if limit == Some(0) {
-        return Err(AppError::usage("--limit must be at least 1").into());
-    }
     Ok(())
 }
 
@@ -391,10 +368,8 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
         allow_secret,
         after,
         limit,
-        all,
     } = command
     {
-        reject_zero_limit(limit)?;
         let mut preview = Pipeline::preview(&cwd, allow_secret)?;
         let total_entries = preview.entries.len();
         let config_include_refusal = preview
@@ -405,7 +380,7 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
             .entries
             .retain(|entry| entry.path.as_str() > after.as_str());
         let candidates = preview.entries.len();
-        let cap = if all { None } else { limit.map(|n| n as usize) };
+        let cap = limit.map(|n| n as usize);
         let mut next_after = None;
         let truncated = if let Some(cap) = cap {
             if candidates > cap && cap > 0 {
@@ -428,6 +403,9 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
                     .collect();
                 let truncated = kept.len() < candidates;
                 preview.entries = kept;
+                if truncated {
+                    next_after = Some(after.clone());
+                }
                 truncated
             } else {
                 false
@@ -476,7 +454,7 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
             if truncated {
                 let _ = writeln!(
                     io::stderr(),
-                    "onedp: showing {} of {} preview entries (pass --all for all entries)",
+                    "onedp: showing {} of {} preview entries (omit --limit for all entries)",
                     preview.entries.len(),
                     total_entries
                 );
@@ -529,9 +507,8 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
             }
         }
         Command::Status { page } => {
-            reject_zero_limit(page.limit)?;
             let head = pipeline.head()?;
-            let cap = page.effective_limit();
+            let cap = page.limit;
             let mut total: u64 = 0;
             let mut after_total: u64 = 0;
             let mut changes = Vec::new();
@@ -547,6 +524,10 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
                 }
             })?;
             let truncated = (changes.len() as u64) < after_total;
+            // With --limit 0 nothing is returned, so resume from the same cursor.
+            if truncated && last_path.is_none() {
+                last_path = Some(page.after.clone());
+            }
             if json {
                 let mut body = serde_json::json!({
                     "head": head,
@@ -581,7 +562,7 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
                 if truncated {
                     let _ = writeln!(
                         io::stderr(),
-                        "onedp: showing {} of {} changes (pass --all or --after {:?} for more)",
+                        "onedp: showing {} of {} changes (omit --limit or pass --after {:?} for more)",
                         changes.len(),
                         total,
                         last_path.as_deref().unwrap_or("")
@@ -635,7 +616,6 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
             max_bytes,
             allow_secret,
         } => {
-            reject_zero_limit(page.limit)?;
             let resolved_from = from.or(pipeline.head()?);
             if text {
                 let path = path.expect("clap requires --path with --text");
@@ -646,7 +626,7 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
                 } else {
                     write_human_text(&mut out, &outcome.diff)?;
                 }
-            } else if !json && (page.limit.is_some() || page.all) {
+            } else if !json && page.limit.is_some() {
                 // Preserve strict streaming bound when --limit is explicitly requested in human mode.
                 let mut write_err = None;
                 pipeline.diff(resolved_from, to, &page.after, page.limit, |p, a, b| {
@@ -660,7 +640,7 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
                     return Err(err.into());
                 }
             } else {
-                let cap = page.effective_limit();
+                let cap = page.limit;
                 let mut total: u64 = 0;
                 let mut changes = Vec::new();
                 let mut last_path: Option<String> = None;
@@ -672,6 +652,10 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
                     }
                 })?;
                 let truncated = (changes.len() as u64) < total;
+                // With --limit 0 nothing is returned, so resume from the same cursor.
+                if truncated && last_path.is_none() {
+                    last_path = Some(page.after.clone());
+                }
                 if json {
                     let mut body = serde_json::json!({
                         "from": resolved_from,
@@ -699,7 +683,7 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
                     if truncated {
                         let _ = writeln!(
                             io::stderr(),
-                            "onedp: showing {} of {} changes (pass --all or --after {:?} for more)",
+                            "onedp: showing {} of {} changes (omit --limit or pass --after {:?} for more)",
                             changes.len(),
                             total,
                             last_path.as_deref().unwrap_or("")
@@ -725,7 +709,6 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
             }
         }
         Command::Lineage { snapshot, page } => {
-            reject_zero_limit(page.limit)?;
             pipeline.lineage(snapshot, &page.after, page.limit, out)?
         }
         Command::Run {
