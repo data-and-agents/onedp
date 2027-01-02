@@ -11,16 +11,41 @@ Build data pipelines with agents. Version every meaningful change. Give future a
 
 ## Install the CLI
 
-Install stable Rust and Cargo via [rustup](https://rustup.rs/) and a C compiler for SQLite.
+Download the prebuilt binary for Apple Silicon macOS or x86-64 Linux. This needs
+no Rust toolchain.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/data-and-agents/onedp/main/install.sh | sh
+```
+
+The installer picks the newest release, checks its SHA256 checksum, and puts
+`onedp` in `$HOME/.local/bin`. Add that directory to `PATH` if your shell
+cannot find `onedp`. To install a specific release or the agent skill too:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/data-and-agents/onedp/main/install.sh | sh -s -- --version v0.3.0
+curl -fsSL https://raw.githubusercontent.com/data-and-agents/onedp/main/install.sh | sh -s -- --skill
+```
+
+`onedp --version` prints the installed version.
+
+[Cargo and manual downloads](#installation-alternatives) · [Set up the agent skill](#set-up-the-agent-skill)
+
+## Installation alternatives
+
+<a name="install-with-cargo"></a>
+<details>
+<summary>Install with Cargo</summary>
+
+Install stable Rust and Cargo via [rustup](https://rustup.rs/) and a C compiler
+for SQLite.
 
 ```sh
 cargo install onedp --locked
 onedp --version
 ```
 
-[Installation alternatives](#installation-alternatives) · [Set up the agent skill](#set-up-the-agent-skill)
-
-## Installation alternatives
+</details>
 
 <a name="prebuilt-binaries-and-checksums"></a>
 <details>
