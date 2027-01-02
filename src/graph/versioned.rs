@@ -520,6 +520,7 @@ pub(super) fn index(
     )?;
     if super::datasets::start(db, id, rebuild)? {
         super::datasets::coco_entries(db, id, desc.datasets.keys())?;
+        super::dataset_metadata::index(pipeline, db, id)?;
         super::datasets::finish(db, id)?;
     }
     Ok(IndexReport {

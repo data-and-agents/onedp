@@ -9,6 +9,10 @@ const SCHEMA: &str = "
         snapshot INTEGER NOT NULL, id TEXT NOT NULL, version TEXT NOT NULL,
         observation TEXT NOT NULL, PRIMARY KEY(snapshot,id)
     ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS dataset_graph_v1_sources(
+        snapshot INTEGER NOT NULL, path TEXT NOT NULL, status TEXT NOT NULL,
+        PRIMARY KEY(snapshot,path)
+    ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS dataset_graph_v1_versions(
         version TEXT PRIMARY KEY, content TEXT NOT NULL
     ) WITHOUT ROWID;
@@ -28,7 +32,24 @@ pub(super) fn start(db: &Connection, snapshot: i64, rebuild: bool) -> Result<boo
         "DELETE FROM dataset_graph_v1_stamps WHERE snapshot=?1",
         [snapshot],
     )?;
+    db.execute(
+        "DELETE FROM dataset_graph_v1_sources WHERE snapshot=?1",
+        [snapshot],
+    )?;
     Ok(true)
+}
+
+pub(super) fn source_status(
+    db: &Connection,
+    snapshot: i64,
+    path: &str,
+    status: &str,
+) -> Result<()> {
+    db.execute(
+        "INSERT OR REPLACE INTO dataset_graph_v1_sources VALUES (?1,?2,?3)",
+        params![snapshot, path, status],
+    )?;
+    Ok(())
 }
 
 pub(super) fn finish(db: &Connection, snapshot: i64) -> Result<()> {
@@ -163,8 +184,16 @@ pub(super) fn query(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let truncated = items.len() > limit as usize;
     items.truncate(limit as usize);
+    let mut sources = db.prepare(
+        "SELECT path,status FROM dataset_graph_v1_sources WHERE snapshot=?1 ORDER BY path",
+    )?;
+    let sources = sources
+        .query_map([snapshot], |row| {
+            Ok(json!({"path": row.get::<_, String>(0)?, "status": row.get::<_, String>(1)?}))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     let next_after = truncated.then(|| &items[items.len() - 1]["id"]);
     Ok(
-        json!({"snapshot": snapshot, "items": items, "truncated": truncated, "next_after": next_after}),
+        json!({"snapshot": snapshot, "items": items, "truncated": truncated, "next_after": next_after, "sources": sources}),
     )
 }
