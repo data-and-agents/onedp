@@ -2969,6 +2969,174 @@ fn partial_inventory_cannot_establish_equality_or_deletion() {
 }
 
 #[test]
+fn partition_rebuild_restores_verified_manifests_and_reuses_valid_evidence() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--graph"]);
+    fs::write(
+        root.join("onedp-graph.json"),
+        r#"{"dataset_sources":{"schema_version":1,"metadata":["meta.json"]}}"#,
+    )
+    .unwrap();
+    for metadata in [
+        include_str!("fixtures/dataset-metadata/complete.json"),
+        include_str!("fixtures/dataset-metadata/one-changed-partition.json"),
+    ] {
+        fs::write(root.join("meta.json"), metadata).unwrap();
+        run(&root, &["snapshot"]);
+    }
+    let args = [
+        "datasets",
+        "2",
+        "--from",
+        "1",
+        "--id",
+        "dataset:demo:orders",
+    ];
+    let expected = graph(&root, &args);
+    let version = expected["current"]["version"].as_str().unwrap();
+    let path = root.join(".onedp/graph.sqlite3");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let current = || -> Value {
+        let content: String = db
+            .query_row(
+                "SELECT content FROM dataset_graph_v1_versions WHERE version=?1",
+                [version],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&content).unwrap()
+    };
+    let manifest = current();
+    let changed = manifest["part_manifest_v1"][0].as_i64().unwrap();
+    let shared = manifest["part_manifest_v1"][1].as_i64().unwrap();
+    // Every repair below must leave the valid changed part physically untouched.
+    db.execute_batch(&format!("CREATE TRIGGER protect_valid_part BEFORE UPDATE ON dataset_partition_v1_parts WHEN OLD.part={changed} BEGIN SELECT RAISE(ABORT,'valid evidence rewritten'); END")).unwrap();
+    let repair = || {
+        let result = invoke(
+            &root,
+            &[
+                "graph",
+                "datasets",
+                "2",
+                "--from",
+                "1",
+                "--id",
+                "dataset:demo:orders",
+            ],
+        );
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("dataset evidence incomplete"));
+        graph(&root, &["index", "2", "--rebuild"]);
+        assert_eq!(graph(&root, &args), expected);
+    };
+
+    // Both references are individually valid, but their order changes the version.
+    let mut reordered = manifest.clone();
+    reordered["part_manifest_v1"]
+        .as_array_mut()
+        .unwrap()
+        .reverse();
+    db.execute(
+        "UPDATE dataset_graph_v1_versions SET content=?1 WHERE version=?2",
+        rusqlite::params![reordered.to_string(), version],
+    )
+    .unwrap();
+    repair();
+    assert_eq!(current(), manifest);
+
+    db.execute("UPDATE dataset_partition_v1_parts SET evidence=json_set(evidence,'$.token','wrong') WHERE part=?1", [shared]).unwrap();
+    repair();
+    assert_eq!(current(), manifest);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM dataset_partition_v1_parts", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+
+    db.execute(
+        "DELETE FROM dataset_graph_v1_versions WHERE version=?1",
+        [version],
+    )
+    .unwrap();
+    repair();
+    assert_eq!(current(), manifest);
+    // Losing a private part changes the physical references, never the public version.
+    db.execute(
+        "DELETE FROM dataset_partition_v1_parts WHERE part=?1",
+        [changed],
+    )
+    .unwrap();
+    repair();
+    drop(db);
+    fs::remove_file(&path).unwrap();
+    for id in ["2", "1"] {
+        graph(&root, &["index", id]);
+    }
+    assert_eq!(graph(&root, &args), expected);
+}
+
+#[test]
+fn incomplete_partition_repair_requires_saved_metadata() {
+    let (scratch, root) = fixture();
+    run(&root, &["init", "--graph"]);
+    fs::write(
+        root.join("onedp-graph.json"),
+        r#"{"dataset_sources":{"schema_version":1,"metadata":["meta.data"]}}"#,
+    )
+    .unwrap();
+    run(&root, &["snapshot"]);
+    fs::write(
+        root.join("meta.data"),
+        include_str!("fixtures/dataset-metadata/complete.json"),
+    )
+    .unwrap();
+    run(&root, &["snapshot"]);
+    let args = ["datasets", "2", "--id", "dataset:demo:orders"];
+    let expected = graph(&root, &args);
+    let db = rusqlite::Connection::open(root.join(".onedp/graph.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE dataset_graph_v1_versions SET content='{}' WHERE version=?1",
+        [expected["current"]["version"].as_str().unwrap()],
+    )
+    .unwrap();
+    let history = rusqlite::Connection::open(root.join(".onedp/history.sqlite3")).unwrap();
+    let pack: String = history
+        .query_row(
+            "SELECT pack FROM objects WHERE size=?1",
+            [include_bytes!("fixtures/dataset-metadata/complete.json").len() as i64],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let file = root.join(".onedp/packs").join(pack);
+    let held = scratch.path().join("held");
+    fs::rename(&file, &held).unwrap();
+    fail(
+        &root,
+        &["graph", "index", "2", "--rebuild"],
+        "dataset evidence incomplete",
+    );
+    fail(
+        &root,
+        &["graph", "datasets", "2", "--id", "dataset:demo:orders"],
+        "dataset evidence incomplete",
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM dataset_graph_v1_stamps WHERE snapshot=2",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    fs::rename(&held, &file).unwrap();
+    graph(&root, &["index", "2", "--rebuild"]);
+    assert_eq!(graph(&root, &args), expected);
+}
+
+#[test]
 fn partition_manifests_share_parts_and_rebuild_from_saved_objects() {
     let (_scratch, root) = fixture();
     run(&root, &["init", "--graph"]);

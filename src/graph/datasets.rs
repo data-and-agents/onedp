@@ -63,6 +63,22 @@ pub(super) fn finish(db: &Connection, snapshot: i64) -> Result<()> {
     Ok(())
 }
 
+fn partition_key(id: &str, source: &Value, snapshot: i64, part: &Value) -> Result<String> {
+    let scope = (part["strength"] != "exact").then_some(snapshot);
+    Ok(coco::digest(&serde_json::to_vec(&(
+        "dataset-part/v1",
+        id,
+        source,
+        scope,
+        part,
+    ))?))
+}
+
+fn version_id(id: &str, snapshot: i64, exact: bool, content: &Value) -> Result<String> {
+    let scope = (!exact).then_some(snapshot);
+    Ok(coco::digest(&serde_json::to_vec(&(id, scope, content))?))
+}
+
 pub(super) fn put(
     db: &Connection,
     snapshot: i64,
@@ -71,47 +87,41 @@ pub(super) fn put(
     exact: bool,
     observation: Value,
 ) -> Result<()> {
-    let scope = (!exact).then_some(snapshot);
-    let version = coco::digest(&serde_json::to_vec(&(id, scope, &content))?);
-    let stored = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM dataset_graph_v1_versions WHERE version=?1)",
-        [&version],
-        |row| row.get::<_, bool>(0),
-    )?;
-    if !stored {
-        if let Some(partitions) = content
-            .as_object_mut()
-            .and_then(|obj| obj.remove("partitions"))
-        {
-            let mut manifest = Vec::new();
-            let mut insert = db.prepare_cached(
-                "INSERT INTO dataset_partition_v1_parts(reuse_key,evidence) VALUES (?1,?2) RETURNING part",
-            )?;
-            let mut lookup = db
-                .prepare_cached("SELECT part FROM dataset_partition_v1_parts WHERE reuse_key=?1")?;
-            for part in partitions.as_array().ok_or("invalid partition manifest")? {
-                let scope = (part["strength"] != "exact").then_some(snapshot);
-                let reuse_key = coco::digest(&serde_json::to_vec(&(
-                    "dataset-part/v1",
-                    id,
-                    &content["source"],
-                    scope,
-                    part,
-                ))?);
-                let reference = lookup
-                    .query_row([&reuse_key], |row| row.get::<_, i64>(0))
-                    .optional()?;
-                manifest.push(match reference {
-                    Some(reference) => reference,
-                    None => {
-                        insert.query_row(params![reuse_key, part.to_string()], |row| row.get(0))?
-                    }
-                });
-            }
-            content["part_manifest_v1"] = json!(manifest);
+    let version = version_id(id, snapshot, exact, &content)?;
+    if let Some(parts) = content
+        .as_object_mut()
+        .and_then(|obj| obj.remove("partitions"))
+    {
+        let mut manifest = Vec::new();
+        let mut lookup = db.prepare_cached(
+            "SELECT part FROM dataset_partition_v1_parts WHERE reuse_key=?1 AND evidence=?2",
+        )?;
+        let mut save = db.prepare_cached(
+            "INSERT INTO dataset_partition_v1_parts(reuse_key,evidence) VALUES (?1,?2)
+             ON CONFLICT(reuse_key) DO UPDATE SET evidence=excluded.evidence RETURNING part",
+        )?;
+        for part in parts.as_array().ok_or("invalid partition manifest")? {
+            let key = partition_key(id, &content["source"], snapshot, part)?;
+            let evidence = part.to_string();
+            let values = params![key, evidence];
+            let reference = match lookup
+                .query_row(values, |row| row.get::<_, i64>(0))
+                .optional()?
+            {
+                Some(reference) => reference,
+                None => save.query_row(values, |row| row.get(0))?,
+            };
+            manifest.push(reference);
         }
+        content["part_manifest_v1"] = json!(manifest);
         db.execute(
-            "INSERT INTO dataset_graph_v1_versions VALUES (?1,?2)",
+            "INSERT INTO dataset_graph_v1_versions VALUES (?1,?2)
+             ON CONFLICT(version) DO UPDATE SET content=excluded.content WHERE content<>excluded.content",
+            params![version, content.to_string()],
+        )?;
+    } else {
+        db.execute(
+            "INSERT OR IGNORE INTO dataset_graph_v1_versions VALUES (?1,?2)",
             params![version, content.to_string()],
         )?;
     }
@@ -161,33 +171,68 @@ fn indexed(db: &Connection, snapshot: i64) -> Result<()> {
     )
 }
 
-type Entry = (String, String, String, String);
+type Entry = (String, String, Option<String>, String);
 
-fn value(db: &Connection, (id, version, content, observation): Entry) -> Result<Value> {
-    let mut content: Value = serde_json::from_str(&content)?;
-    if let Some(manifest) = content
+fn hydrate(db: &Connection, id: &str, snapshot: i64, content: &mut Value) -> Result<()> {
+    let Some(manifest) = content
         .as_object_mut()
         .and_then(|obj| obj.remove("part_manifest_v1"))
+    else {
+        return Ok(());
+    };
+    if content.get("partitions").is_some() {
+        return Err("conflicting stored partition representations".into());
+    }
+    let mut lookup = db.prepare_cached(
+        "SELECT reuse_key,evidence FROM dataset_partition_v1_parts WHERE part=?1",
+    )?;
+    let mut partitions = Vec::new();
+    for reference in manifest
+        .as_array()
+        .ok_or("invalid stored partition manifest")?
     {
-        let mut lookup =
-            db.prepare_cached("SELECT evidence FROM dataset_partition_v1_parts WHERE part=?1")?;
-        let mut partitions = Vec::new();
-        for part in manifest
-            .as_array()
-            .ok_or("invalid stored partition manifest")?
-        {
-            let evidence: String = lookup.query_row(
-                [part.as_i64().ok_or("invalid stored partition reference")?],
-                |row| row.get(0),
-            )?;
-            partitions.push(serde_json::from_str::<Value>(&evidence)?);
+        let (key, evidence): (String, String) = lookup.query_row(
+            [reference
+                .as_i64()
+                .ok_or("invalid stored partition reference")?],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let evidence: Value = serde_json::from_str(&evidence)?;
+        if key != partition_key(id, &content["source"], snapshot, &evidence)? {
+            return Err("partition evidence does not match its scoped key".into());
         }
-        content["partitions"] = Value::Array(partitions);
+        partitions.push(evidence);
+    }
+    content["partitions"] = Value::Array(partitions);
+    Ok(())
+}
+
+fn value(
+    db: &Connection,
+    snapshot: i64,
+    (id, version, content, observation): Entry,
+) -> Result<Value> {
+    let mut content: Value =
+        serde_json::from_str(content.as_deref().ok_or("missing stored version")?)?;
+    let observation: Value = serde_json::from_str(&observation)?;
+    hydrate(db, &id, snapshot, &mut content)?;
+    let inventory = content.get("partitions").is_some()
+        || observation["metadata_path"].is_string()
+        || observation["declaration_path"].is_string();
+    if inventory
+        && version_id(
+            &id,
+            snapshot,
+            observation["version_exact"] == true,
+            &content,
+        )? != version
+    {
+        return Err("dataset version content does not match its ID".into());
     }
     Ok(json!({
         "id": id, "version": version,
         "content": content,
-        "observation": serde_json::from_str::<Value>(&observation)?,
+        "observation": observation,
     }))
 }
 
@@ -198,13 +243,14 @@ fn entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
 fn get(db: &Connection, snapshot: i64, id: &str) -> Result<Option<Value>> {
     db.query_row(
         "SELECT s.id,s.version,v.content,s.observation FROM dataset_graph_v1_stamps s
-         JOIN dataset_graph_v1_versions v USING(version) WHERE s.snapshot=?1 AND s.id=?2",
+         LEFT JOIN dataset_graph_v1_versions v USING(version) WHERE s.snapshot=?1 AND s.id=?2",
         params![snapshot, id],
         entry,
     )
-    .optional()?
-    .map(|item| value(db, item))
-    .transpose()
+    .optional()
+    .map_err(Into::into)
+    .and_then(|row| row.map(|item| value(db, snapshot, item)).transpose())
+    .map_err(|error| format!("dataset evidence incomplete for {id} at snapshot {snapshot}: {error}; run onedp graph index {snapshot} --rebuild").into())
 }
 
 fn compare_partitions(before: &Value, after: &Value) -> Option<Value> {

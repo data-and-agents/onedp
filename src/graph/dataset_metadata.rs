@@ -301,7 +301,8 @@ fn artifact(
         return Ok(("limit_exceeded", None));
     }
     *remaining -= version.size;
-    let Some(json) = unique_json::parse(&pipeline.evidence_bytes(&version)?) else {
+    let bytes = pipeline.evidence_bytes(&version).map_err(|error| format!("dataset evidence incomplete: cannot read saved metadata {path} for snapshot {snapshot}: {error}"))?;
+    let Some(json) = unique_json::parse(&bytes) else {
         return Ok(("invalid", None));
     };
     if json
