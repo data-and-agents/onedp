@@ -21,7 +21,7 @@ def run_cmd(cmd, cwd, env=None, check=True):
 
 
 def checker_dir(eval_root: Path) -> Path:
-    return eval_root.parent / f"{eval_root.name}.checker"
+    return eval_root / ".checker"
 
 
 def setup_tasks(eval_root: Path, onedp_bin: Path, repo_root: Path):
@@ -31,7 +31,8 @@ def setup_tasks(eval_root: Path, onedp_bin: Path, repo_root: Path):
         if any(eval_root.iterdir()):
             raise SystemExit(f"refusing to use nonempty evaluation directory: {eval_root}")
     else:
-        eval_root.mkdir(parents=True)
+        eval_root.mkdir(parents=True, exist_ok=False)
+    checker_dir(eval_root).mkdir(exist_ok=False)
     tasks = []
 
     t1 = eval_root / "task1_finance_row_drop"
@@ -49,9 +50,7 @@ def setup_tasks(eval_root: Path, onedp_bin: Path, repo_root: Path):
         p1,
         env,
     )
-    checker = checker_dir(eval_root)
-    checker.mkdir(parents=True, exist_ok=True)
-    (checker / "bad_features.csv").write_bytes((p1 / "features.csv").read_bytes())
+    (checker_dir(eval_root) / "bad_features.csv").write_bytes((p1 / "features.csv").read_bytes())
     tasks.append({
         "id": "finance-row-drop",
         "workdir": str(p1),
