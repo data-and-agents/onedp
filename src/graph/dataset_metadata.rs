@@ -1,5 +1,8 @@
 use super::{datasets, schema, unique_json, valid_evidence_path, Config, CONFIG};
-use crate::{pipeline::Pipeline, Result};
+use crate::{
+    pipeline::{Pipeline, Version},
+    Result,
+};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -19,7 +22,28 @@ struct Sources {
     #[serde(default)]
     partitioned_files: Vec<LocalInventory>,
     #[serde(default)]
-    metadata: Vec<String>,
+    metadata: Metadata,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Metadata {
+    Paths(Vec<String>),
+    Segments(Vec<Segment>),
+}
+
+impl Default for Metadata {
+    fn default() -> Self {
+        Self::Paths(Vec::new())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Segment {
+    path: String,
+    records: usize,
+    bytes: u64,
 }
 
 #[derive(Deserialize)]
@@ -200,8 +224,15 @@ fn pointer(path: &str) -> bool {
 
 impl Sources {
     fn valid(&self) -> bool {
-        self.schema_version == 1
-            && self.files.len() <= 100
+        (match (&self.metadata, self.schema_version) {
+            (Metadata::Paths(paths), 1) => {
+                paths.len() <= 16
+                    && distinct(paths.iter().map(String::as_str))
+                    && paths.iter().all(|path| valid_evidence_path(path))
+            }
+            (Metadata::Segments(_), 2) => true,
+            _ => false,
+        }) && self.files.len() <= 100
             && self.partitioned_files.len() <= 100
             && self.partitioned_files.iter().all(|inventory| {
                 identifier(&inventory.namespace)
@@ -215,9 +246,6 @@ impl Sources {
                         .iter()
                         .all(|part| valid_evidence_path(&part.path))
             })
-            && self.metadata.len() <= 16
-            && distinct(self.metadata.iter().map(String::as_str))
-            && self.metadata.iter().all(|path| valid_evidence_path(path))
             && self.files.iter().all(|file| {
                 identifier(&file.namespace)
                     && identifier(&file.name)
@@ -301,7 +329,16 @@ fn artifact(
         return Ok(("limit_exceeded", None));
     }
     *remaining -= version.size;
-    let bytes = pipeline.evidence_bytes(&version).map_err(|error| format!("dataset evidence incomplete: cannot read saved metadata {path} for snapshot {snapshot}: {error}"))?;
+    read_artifact(pipeline, snapshot, path, &version)
+}
+
+fn read_artifact(
+    pipeline: &Pipeline,
+    snapshot: i64,
+    path: &str,
+    version: &Version,
+) -> Result<(&'static str, Option<Artifact>)> {
+    let bytes = pipeline.evidence_bytes(version).map_err(|error| format!("dataset evidence incomplete: cannot read saved metadata {path} for snapshot {snapshot}: {error}"))?;
     let Some(json) = unique_json::parse(&bytes) else {
         return Ok(("invalid", None));
     };
@@ -352,6 +389,102 @@ fn saved_metric(
     }))
 }
 
+fn put_observation(
+    db: &Connection,
+    snapshot: i64,
+    id: &str,
+    path: &str,
+    mut observation: Observation,
+) -> Result<()> {
+    observation
+        .partitions
+        .sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    let exact = observation.coverage == Coverage::Complete
+        && observation
+            .partitions
+            .iter()
+            .all(|part| part.strength == Strength::Exact);
+    datasets::put(
+        db,
+        snapshot,
+        id,
+        json!({
+            "namespace": observation.namespace, "name": observation.name,
+            "source": observation.source, "partitions": observation.partitions,
+        }),
+        exact,
+        json!({
+            "metadata_path": path, "coverage": observation.coverage, "version_exact": exact,
+            "schema": observation.schema, "key": observation.key, "metrics": observation.metrics,
+            "producer": observation.producer,
+        }),
+    )
+}
+
+// Both graph formats call this inside the transaction that replaces the snapshot pin.
+fn stage_segments(
+    pipeline: &Pipeline,
+    db: &Connection,
+    snapshot: i64,
+    segments: &[Segment],
+    local: &BTreeMap<String, usize>,
+) -> Result<()> {
+    if segments.len() > 40 {
+        return Err(format!("{CONFIG}: at most 40 metadata segments are allowed").into());
+    }
+    if let Some((id, _)) = local.iter().find(|(_, count)| **count > 1) {
+        return Err(format!("{CONFIG}: duplicate local dataset {id}").into());
+    }
+    let mut paths = BTreeSet::new();
+    let mut total_bytes = 0;
+    let mut records = local.len();
+    let mut saved = Vec::with_capacity(segments.len());
+    for segment in segments {
+        let path = &segment.path;
+        if !label(path) || !valid_evidence_path(path) || !paths.insert(path) {
+            return Err(format!("{CONFIG}: invalid or repeated segment path {path:?}").into());
+        }
+        if !(1..=MAX_DATASETS).contains(&segment.records) || segment.bytes > MAX_ARTIFACT {
+            return Err(format!("metadata segment {path}: segment limit exceeded").into());
+        }
+        records += segment.records;
+        total_bytes += segment.bytes;
+        if total_bytes > MAX_TOTAL || records > 10_240 {
+            return Err(format!("metadata segment {path}: snapshot limit exceeded").into());
+        }
+        let version = pipeline
+            .saved_version(snapshot, path)?
+            .ok_or_else(|| format!("metadata segment {path}: missing"))?;
+        if version.size != segment.bytes {
+            return Err(format!("metadata segment {path}: byte length mismatch").into());
+        }
+        saved.push((segment, version));
+    }
+
+    let mut exists = db.prepare(
+        "SELECT EXISTS(SELECT 1 FROM dataset_graph_v1_stamps WHERE snapshot=?1 AND id=?2)",
+    )?;
+    for (segment, version) in saved {
+        let path = &segment.path;
+        let (status, parsed) = read_artifact(pipeline, snapshot, path, &version)?;
+        let parsed = parsed.ok_or_else(|| format!("metadata segment {path}: {status}"))?;
+        if parsed.datasets.len() != segment.records {
+            return Err(format!("metadata segment {path}: record count mismatch").into());
+        }
+        for observation in parsed.datasets {
+            let id = id(&observation.namespace, &observation.name);
+            if local.contains_key(&id)
+                || exists.query_row(rusqlite::params![snapshot, id], |row| row.get::<_, bool>(0))?
+            {
+                return Err(format!("metadata segment {path}: duplicate dataset {id}").into());
+            }
+            put_observation(db, snapshot, &id, path, observation)?;
+        }
+        datasets::source_status(db, snapshot, path, "available")?;
+    }
+    Ok(())
+}
+
 pub(super) fn index(pipeline: &Pipeline, db: &Connection, snapshot: i64) -> Result<()> {
     let Some(version) = pipeline.saved_version(snapshot, CONFIG)? else {
         return Ok(());
@@ -359,9 +492,17 @@ pub(super) fn index(pipeline: &Pipeline, db: &Connection, snapshot: i64) -> Resu
     if version.size > 64 << 10 {
         return Ok(());
     }
-    let config = unique_json::parse(&pipeline.evidence_bytes(&version)?)
-        .and_then(|json| serde_json::from_value::<Config>(json).ok());
+    let json = unique_json::parse(&pipeline.evidence_bytes(&version)?);
+    let segmented = json
+        .as_ref()
+        .and_then(|root| root.pointer("/dataset_sources/schema_version"))
+        .and_then(serde_json::Value::as_u64)
+        == Some(2);
+    let config = json.and_then(|json| serde_json::from_value::<Config>(json).ok());
     let Some(config) = config.filter(Config::valid) else {
+        if segmented {
+            return Err(format!("{CONFIG}: invalid version 2 segment declarations").into());
+        }
         return Ok(());
     };
     let Some(section) = config.dataset_sources else {
@@ -369,7 +510,7 @@ pub(super) fn index(pipeline: &Pipeline, db: &Connection, snapshot: i64) -> Resu
     };
     if section["schema_version"]
         .as_u64()
-        .is_some_and(|version| version != 1)
+        .is_some_and(|version| !matches!(version, 1 | 2))
     {
         return datasets::source_status(db, snapshot, CONFIG, "unsupported");
     }
@@ -377,6 +518,9 @@ pub(super) fn index(pipeline: &Pipeline, db: &Connection, snapshot: i64) -> Resu
         .ok()
         .filter(Sources::valid);
     let Some(sources) = sources else {
+        if segmented {
+            return Err(format!("{CONFIG}: invalid version 2 segment declarations").into());
+        }
         return datasets::source_status(db, snapshot, CONFIG, "invalid");
     };
 
@@ -391,7 +535,14 @@ pub(super) fn index(pipeline: &Pipeline, db: &Connection, snapshot: i64) -> Resu
             .entry(id(&inventory.namespace, &inventory.name))
             .or_insert(0) += 1;
     }
-    for path in &sources.metadata {
+    let paths = match &sources.metadata {
+        Metadata::Segments(segments) => {
+            stage_segments(pipeline, db, snapshot, segments, &counts)?;
+            &[][..]
+        }
+        Metadata::Paths(paths) => paths.as_slice(),
+    };
+    for path in paths {
         let (status, artifact) = artifact(pipeline, snapshot, path, &mut remaining)?;
         datasets::source_status(db, snapshot, path, status)?;
         if let Some(artifact) = artifact {
@@ -405,35 +556,13 @@ pub(super) fn index(pipeline: &Pipeline, db: &Connection, snapshot: i64) -> Resu
     }
     for (path, observations) in imported {
         let mut ambiguous = false;
-        for mut observation in observations {
+        for observation in observations {
             let id = id(&observation.namespace, &observation.name);
             if counts[&id] != 1 {
                 ambiguous = true;
                 continue;
             }
-            observation
-                .partitions
-                .sort_unstable_by(|a, b| a.id.cmp(&b.id));
-            let exact = observation.coverage == Coverage::Complete
-                && observation
-                    .partitions
-                    .iter()
-                    .all(|part| part.strength == Strength::Exact);
-            datasets::put(
-                db,
-                snapshot,
-                &id,
-                json!({
-                    "namespace": observation.namespace, "name": observation.name,
-                    "source": observation.source, "partitions": observation.partitions,
-                }),
-                exact,
-                json!({
-                    "metadata_path": path, "coverage": observation.coverage, "version_exact": exact,
-                    "schema": observation.schema, "key": observation.key, "metrics": observation.metrics,
-                    "producer": observation.producer,
-                }),
-            )?;
+            put_observation(db, snapshot, &id, path, observation)?;
         }
         if ambiguous {
             datasets::source_status(db, snapshot, path, "ambiguous")?;
