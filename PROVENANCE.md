@@ -32,3 +32,6 @@ alternative licenses. Keep upstream notice and license files intact.
 Before distributing binaries, review the exact dependency graph for each
 target, any bundled C code, and all applicable license and attribution files
 for that graph.
+
+The vision graph example and reliability tests generate original synthetic
+fixtures locally under the project Apache-2.0 license.

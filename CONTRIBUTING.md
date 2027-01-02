@@ -13,7 +13,7 @@ record their sources and licenses and include the required notices. See
 ## Check your change
 
 Run these commands from the source directory using the
-[build prerequisites](README.md#install-from-source).
+[build prerequisites](README.md#install-from-source) and Python 3.8+ for the synthetic replays.
 
 ```sh
 cargo +stable fmt --check
