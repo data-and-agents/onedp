@@ -1,8 +1,9 @@
 use clap::{Parser, Subcommand};
 use pipeline::{Pipeline, Version};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::{
-    env, fmt,
+    env, fmt, fs,
     io::{self, IsTerminal, Write},
     path::PathBuf,
     process::ExitCode,
@@ -18,6 +19,7 @@ mod tree;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const JSON_SCHEMA_VERSION: u32 = 1;
+const BUNDLED_SKILL: &str = include_str!("../skills/onedp/SKILL.md");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -267,6 +269,22 @@ enum Command {
         #[arg(last = true)]
         command: Vec<String>,
     },
+    /// Manage the bundled onedp agent skill.
+    #[command(subcommand)]
+    Skill(SkillCommand),
+}
+
+#[derive(Subcommand)]
+enum SkillCommand {
+    /// Install the bundled SKILL.md for coding agents.
+    Install {
+        /// Destination directory (defaults to ~/.agents/skills/onedp).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Overwrite an existing differing SKILL.md.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(clap::Args)]
@@ -319,6 +337,21 @@ fn write_json(out: &mut impl Write, body: impl Serialize) -> Result<()> {
 fn execute(command: Command, json: bool) -> Result<ExitCode> {
     let cwd = env::current_dir()?.canonicalize()?;
     let mut out = io::stdout().lock();
+
+    if let Command::Skill(SkillCommand::Install { dir, force }) = command {
+        let installed = install_skill(dir, force)?;
+        if json {
+            write_json(&mut out, &installed)?;
+        } else {
+            let verb = match installed.status {
+                "installed" => "Installed",
+                "updated" => "Updated",
+                _ => "Already up to date:",
+            };
+            writeln!(out, "{verb} {}", installed.path.display())?;
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
 
     if let Command::Init { graph, no_graph } = command {
         let maintenance = if graph || no_graph { Some(graph) } else { None };
@@ -456,7 +489,9 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
     }
     let mut pipeline = Pipeline::discover(&cwd)?;
     match command {
-        Command::Init { .. } | Command::Graph(_) | Command::Preview { .. } => unreachable!(),
+        Command::Init { .. } | Command::Graph(_) | Command::Preview { .. } | Command::Skill(_) => {
+            unreachable!()
+        }
         Command::Snapshot {
             message,
             allow_secret,
@@ -742,6 +777,82 @@ fn write_human_text(out: &mut impl Write, text: &str) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[derive(Serialize)]
+struct SkillInstall {
+    status: &'static str,
+    path: PathBuf,
+    version: &'static str,
+    digest: String,
+}
+
+fn install_skill(dir: Option<PathBuf>, force: bool) -> Result<SkillInstall> {
+    let dest_dir = match dir {
+        Some(dir) => dir,
+        None => {
+            let home = env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .ok_or("HOME is not set; pass --dir")?;
+            PathBuf::from(home)
+                .join(".agents")
+                .join("skills")
+                .join("onedp")
+        }
+    };
+    let target = dest_dir.join("SKILL.md");
+    let digest = hex::encode(Sha256::digest(BUNDLED_SKILL.as_bytes()));
+    let version = env!("CARGO_PKG_VERSION");
+    let status = match fs::symlink_metadata(&target) {
+        Ok(meta) => {
+            if !meta.is_file() {
+                return Err(AppError::refused(
+                    ErrorReason::DestinationExists,
+                    format!(
+                        "refusing to overwrite non-regular file at {}",
+                        target.display()
+                    ),
+                    Some("Choose another --dir, or replace the non-regular path yourself.".into()),
+                )
+                .into());
+            }
+            let existing = fs::read(&target)?;
+            if existing == BUNDLED_SKILL.as_bytes() {
+                "unchanged"
+            } else if !force {
+                return Err(AppError::refused(
+                    ErrorReason::DestinationExists,
+                    format!(
+                        "existing skill differs at {}; review it or pass --force to overwrite",
+                        target.display()
+                    ),
+                    Some("Review the existing skill before replacing it.".into()),
+                )
+                .into());
+            } else {
+                let mut tmp = tempfile::NamedTempFile::new_in(&dest_dir)?;
+                tmp.write_all(BUNDLED_SKILL.as_bytes())?;
+                tmp.as_file().sync_all()?;
+                tmp.persist(&target).map_err(|e| e.error)?;
+                "updated"
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(&dest_dir)?;
+            let mut tmp = tempfile::NamedTempFile::new_in(&dest_dir)?;
+            tmp.write_all(BUNDLED_SKILL.as_bytes())?;
+            tmp.as_file().sync_all()?;
+            tmp.persist_noclobber(&target).map_err(|e| e.error)?;
+            "installed"
+        }
+        Err(err) => return Err(err.into()),
+    };
+    Ok(SkillInstall {
+        status,
+        path: target,
+        version,
+        digest,
+    })
 }
 
 fn record_change(path: &str, old: Option<&Version>, new: Option<&Version>) -> Change {

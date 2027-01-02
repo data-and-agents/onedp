@@ -3634,6 +3634,96 @@ fn timeout_survives_failed_after_capture_and_differs_from_exit_124() {
 }
 
 #[test]
+fn skill_install_is_idempotent_and_guards_existing_files() {
+    let (scratch, root) = fixture();
+    let custom_dir = scratch.path().join("custom-skill");
+    let bundled =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("skills/onedp/SKILL.md"))
+            .unwrap();
+
+    // Works outside any initialized pipeline.
+    let first: Value = serde_json::from_str(&run(
+        &root,
+        &[
+            "skill",
+            "install",
+            "--dir",
+            custom_dir.to_str().unwrap(),
+            "--json",
+        ],
+    ))
+    .unwrap();
+    assert_eq!(first["schema_version"], 1);
+    assert_eq!(first["status"], "installed");
+    assert_eq!(first["version"], env!("CARGO_PKG_VERSION"));
+    let installed_path = custom_dir.join("SKILL.md");
+    assert_eq!(fs::read_to_string(&installed_path).unwrap(), bundled);
+
+    // Second install is idempotent.
+    let second: Value = serde_json::from_str(&run(
+        &root,
+        &[
+            "skill",
+            "install",
+            "--dir",
+            custom_dir.to_str().unwrap(),
+            "--json",
+        ],
+    ))
+    .unwrap();
+    assert_eq!(second["status"], "unchanged");
+
+    // Differing file is refused without --force (exit code 3).
+    fs::write(&installed_path, "custom edits\n").unwrap();
+    let refused = invoke(
+        &root,
+        &[
+            "skill",
+            "install",
+            "--dir",
+            custom_dir.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(refused.status.code(), Some(3));
+    assert_eq!(
+        fs::read_to_string(&installed_path).unwrap(),
+        "custom edits\n"
+    );
+
+    // --force overwrites and reports updated.
+    let forced: Value = serde_json::from_str(&run(
+        &root,
+        &[
+            "skill",
+            "install",
+            "--dir",
+            custom_dir.to_str().unwrap(),
+            "--force",
+            "--json",
+        ],
+    ))
+    .unwrap();
+    assert_eq!(forced["status"], "updated");
+    assert_eq!(fs::read_to_string(&installed_path).unwrap(), bundled);
+
+    // Default dir installs to $HOME/.agents/skills/onedp/SKILL.md.
+    let fake_home = scratch.path().join("fake-home");
+    fs::create_dir(&fake_home).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_onedp"))
+        .current_dir(&root)
+        .env("HOME", &fake_home)
+        .args(["skill", "install"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        fs::read_to_string(fake_home.join(".agents/skills/onedp/SKILL.md")).unwrap(),
+        bundled
+    );
+}
+
+#[test]
 fn preview_hint_uses_full_tree_and_zero_limit_returns_no_entries() {
     let (_scratch, root) = fixture();
     run(&root, &["init", "--no-graph"]);
