@@ -7,6 +7,7 @@ Build data pipelines with agents. Version every meaningful change. Give future a
 - **CLI** saves local snapshots, runs a pipeline command, compares file and graph evidence, and restores saved bytes.
 - **`$onedp` agent skill** guides discovery, safe execution, validation, recovery, and handoff. [Set up the skill](#set-up-the-agent-skill).
 - **Reference pipeline** normalizes real crop biomass labels. [Run the GrassClover example](examples/grassclover/README.md).
+- **Synthetic examples** [Trace and restore finance and vision datasets](examples/README.md).
 
 ## Install the CLI
 
