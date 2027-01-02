@@ -518,6 +518,10 @@ pub(super) fn index(
         "INSERT OR REPLACE INTO graph_pins VALUES(?1,?2)",
         params![id, root],
     )?;
+    if super::datasets::start(db, id, rebuild)? {
+        super::datasets::coco_entries(db, id, desc.datasets.keys())?;
+        super::datasets::finish(db, id)?;
+    }
     Ok(IndexReport {
         schema_version: 1,
         snapshot: id,
