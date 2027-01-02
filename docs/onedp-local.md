@@ -89,6 +89,8 @@ again and enforces limits on actual bytes. A preview never authorizes a save.
 
 ## Automation and recovery
 
+Pass `onedp run --timeout SECONDS` to terminate a hung child process group, still capture the after snapshot, and exit with code `124` (`timed_out: true` in `--json` and lineage). Pass `onedp run -- CMD ARGS` to run a one-off stage command without editing `onedp.json`.
+
 For schema 1 commands accept additional fields. Parse one complete JSON
 value from stdout. `snapshot` and `run` add `graph_warnings`, an array of saved
 IDs whose automatic indexing failed. Fix the graph issue and run

@@ -12,11 +12,12 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     os::unix::{
         fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
-        process::ExitStatusExt,
+        process::{CommandExt, ExitStatusExt},
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const FORMAT: i64 = 1;
@@ -140,6 +141,10 @@ pub(crate) struct Snapshot {
     pub run: Option<RunEvidence>,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct RunEvidence {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -147,6 +152,10 @@ pub(crate) struct RunEvidence {
     pub before: i64,
     command: Vec<String>,
     pub exit_code: i32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub timed_out: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, clap::Args)]
@@ -190,6 +199,8 @@ pub(crate) struct RunOutcome {
     pub before: i64,
     pub after: i64,
     pub exit_code: i32,
+    pub timed_out: bool,
+    pub timeout_secs: Option<u64>,
     pub graph_warnings: Vec<i64>,
 }
 
@@ -674,6 +685,8 @@ impl Pipeline {
         child_stdout_to_stderr: bool,
         allow_secret: bool,
         declaration: Declaration,
+        timeout_secs: Option<u64>,
+        override_command: Option<Vec<String>>,
     ) -> Result<RunOutcome> {
         let mut progress = RunFailure {
             phase: "before",
@@ -682,34 +695,50 @@ impl Pipeline {
             graph_warnings: Vec::new(),
         };
         let declared = declaration.checked().map_err(|e| progress.error(e))?;
-        let (before, config) = self
-            .capture("Before ETL", None, allow_secret, read_config)
-            .map_err(|e| progress.error(e))?;
+        if let Some(ref cmd) = override_command {
+            validate_command(cmd, "command").map_err(|e| progress.error(e))?;
+        }
+        let (before, command) = match override_command {
+            Some(cmd) => {
+                let (id, ()) = self
+                    .capture("Before ETL", None, allow_secret, |_, _, _| Ok(()))
+                    .map_err(|e| progress.error(e))?;
+                (id, cmd)
+            }
+            None => {
+                let (id, config) = self
+                    .capture("Before ETL", None, allow_secret, read_config)
+                    .map_err(|e| progress.error(e))?;
+                (id, config.command)
+            }
+        };
         progress.before = Some(before);
         progress.graph_warnings.extend(self.maintain_graph(before));
         progress.phase = "launch";
-        let mut args = config.command.iter();
+        let mut args = command.iter();
         let program = args.next().expect("validated command");
         let mut cmd = Command::new(program);
-        cmd.args(args).current_dir(&self.root);
+        cmd.args(args).current_dir(&self.root).process_group(0);
         if child_stdout_to_stderr {
             let stderr = rustix::io::dup(io::stderr()).map_err(|e| progress.error(e.into()))?;
             cmd.stdout(Stdio::from(stderr));
         }
         let mut child = cmd.spawn().map_err(|e| progress.error(e.into()))?;
+        let pgid = child.id();
         progress.phase = "wait";
-        let status = child.wait().map_err(|e| progress.error(e.into()))?;
-        let exit_code = status
-            .code()
-            .or_else(|| status.signal().map(|sig| 128 + sig))
-            .unwrap_or(1);
+        let (exit_code, timed_out) =
+            wait_with_timeout(&mut child, pgid, timeout_secs).map_err(|e| progress.error(e))?;
         let evidence = RunEvidence {
             declared,
             before,
-            command: config.command,
+            command,
             exit_code,
+            timed_out,
+            timeout_secs: timed_out.then_some(timeout_secs).flatten(),
         };
-        let message = if exit_code == 0 {
+        let message = if timed_out {
+            format!("After ETL (timed out after {}s)", timeout_secs.unwrap_or(0))
+        } else if exit_code == 0 {
             "After ETL".to_owned()
         } else {
             format!("After ETL (failed, exit {exit_code})")
@@ -725,6 +754,8 @@ impl Pipeline {
             before,
             after,
             exit_code,
+            timed_out,
+            timeout_secs,
         })
     }
 
@@ -1178,12 +1209,76 @@ fn read_config(db: &Connection, id: i64, packs: Option<&Path>) -> Result<Config>
     let mut text = Vec::new();
     pack::Payload::open(db, packs, &digest, size)?.copy_verified(&digest, &mut text)?;
     let config: Config = parse_config(&text)?;
-    if config.command.first().is_none_or(String::is_empty)
-        || config.command.iter().any(|arg| arg.contains('\0'))
-    {
-        return Err("set onedp.json command to an executable followed by its arguments".into());
-    }
+    validate_command(&config.command, "onedp.json command")?;
     Ok(config)
+}
+
+fn validate_command(command: &[String], label: &str) -> Result<()> {
+    if command.first().is_none_or(String::is_empty) || command.iter().any(|arg| arg.contains('\0'))
+    {
+        return Err(format!("set {label} to an executable followed by its arguments").into());
+    }
+    Ok(())
+}
+
+fn signal_process_group(pgid: u32, signal: i32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    if let Ok(pgid) = i32::try_from(pgid) {
+        if pgid > 0 {
+            // SAFETY: POSIX kill with negative pid signals the process group.
+            unsafe {
+                kill(-pgid, signal);
+            }
+        }
+    }
+}
+
+fn wait_with_timeout(
+    child: &mut std::process::Child,
+    pgid: u32,
+    timeout_secs: Option<u64>,
+) -> Result<(i32, bool)> {
+    const SIGTERM: i32 = 15;
+    const SIGKILL: i32 = 9;
+    const TIMEOUT_EXIT_CODE: i32 = 124;
+    let Some(secs) = timeout_secs else {
+        let status = child.wait()?;
+        let exit_code = status
+            .code()
+            .or_else(|| status.signal().map(|sig| 128 + sig))
+            .unwrap_or(1);
+        return Ok((exit_code, false));
+    };
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let exit_code = status
+                .code()
+                .or_else(|| status.signal().map(|sig| 128 + sig))
+                .unwrap_or(1);
+            return Ok((exit_code, false));
+        }
+        if Instant::now() >= deadline {
+            signal_process_group(pgid, SIGTERM);
+            let grace_end = Instant::now() + Duration::from_millis(500);
+            let mut reaped = false;
+            while Instant::now() < grace_end {
+                if child.try_wait()?.is_some() {
+                    reaped = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            signal_process_group(pgid, SIGKILL);
+            if !reaped {
+                let _ = child.wait();
+            }
+            return Ok((TIMEOUT_EXIT_CODE, true));
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
 }
 
 fn store(
