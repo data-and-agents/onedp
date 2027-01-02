@@ -151,6 +151,11 @@ pub(super) fn page<T>(items: impl IntoIterator<Item = T>, limit: u32) -> Page<T>
 }
 
 pub(super) fn execute(pipeline: &Pipeline, command: Command) -> Result<Value> {
+    if let Command::Context { snapshot, .. } = &command {
+        if !pipeline.graph_path().try_exists()? {
+            return Err(format!("graph is missing; run onedp graph index {snapshot}").into());
+        }
+    }
     let db = open(pipeline, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     // Keep both graph projections on one SQLite read snapshot during a comparison.
     let tx = db.unchecked_transaction()?;

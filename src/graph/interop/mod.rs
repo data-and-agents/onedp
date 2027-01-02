@@ -321,6 +321,33 @@ impl Interop {
         });
     }
 
+    pub(super) fn scoped_dbt_resource(
+        &self,
+        pipeline: &crate::pipeline::Pipeline,
+        snapshot: i64,
+        manifest: &str,
+        resource: &str,
+    ) -> Result<Option<&str>> {
+        let Some(id) = self.dbt_resource(manifest, resource) else {
+            return Ok(None);
+        };
+        let Some(package) = resource.split('.').nth(1).filter(|name| !name.is_empty()) else {
+            return Ok(None);
+        };
+        let Some(version) = pipeline
+            .saved_version(snapshot, manifest)?
+            .filter(|v| v.size <= MAX_FILE)
+        else {
+            return Ok(None);
+        };
+        let manifest = serde_json::from_slice::<Value>(&pipeline.evidence_bytes(&version)?).ok();
+        let matches_project = manifest
+            .as_ref()
+            .and_then(|value| value["metadata"]["project_name"].as_str())
+            == Some(package);
+        Ok(matches_project.then_some(id))
+    }
+
     pub(super) fn dbt_resource(&self, manifest: &str, resource: &str) -> Option<&str> {
         self.nodes.iter().find_map(|(id, node)| match node {
             Node::DbtResource {
