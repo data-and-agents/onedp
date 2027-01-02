@@ -7,6 +7,7 @@ on:
     paths:
       - ".github/workflows/release.yml"
       - "scripts/release/**"
+      - "scripts/test-install.sh"
       - "install.sh"
   workflow_dispatch:
 
@@ -80,6 +81,7 @@ jobs:
           persist-credentials: false
       - run: shellcheck -s sh install.sh
       - run: sh -n install.sh && dash -n install.sh
+      - run: sh scripts/test-install.sh
 
   draft:
     name: Create draft release
@@ -89,6 +91,8 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -97,8 +101,13 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - run: cp install.sh dist/install.sh
       - run: python3 scripts/release/package.py checksums --out dist
       - run: ls -l dist && cat dist/SHA256SUMS
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/*
       - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -125,12 +134,14 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - run: cp install.sh dist/install.sh
       - run: python3 scripts/release/package.py checksums --out dist
       - name: Check archives
         run: |
           ls -l dist
           cat dist/SHA256SUMS
           (cd dist && sha256sum -c SHA256SUMS)
+          grep -q '  install.sh$' dist/SHA256SUMS
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
           for archive in dist/*.tar.gz; do tar -tzf "$archive" >/dev/null; done
           tar -xzOf "dist/onedp-v$version-x86_64-unknown-linux-musl.tar.gz" onedp > onedp

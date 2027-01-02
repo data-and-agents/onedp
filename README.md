@@ -11,27 +11,57 @@ Build data pipelines with agents. Version every meaningful change. Give future a
 
 ## Install the CLI
 
-Download the prebuilt binary for Apple Silicon macOS or x86-64 Linux. This needs
-no Rust toolchain.
+Install stable Rust and Cargo via [rustup](https://rustup.rs/) and a C compiler for SQLite.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/data-and-agents/onedp/main/install.sh | sh
+cargo install onedp --locked
+onedp --version
 ```
 
-The installer picks the newest release, checks its SHA256 checksum, and puts
-`onedp` in `$HOME/.local/bin`. Add that directory to `PATH` if your shell
-cannot find `onedp`. To install a specific release or the agent skill too:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/data-and-agents/onedp/main/install.sh | sh -s -- --version v0.3.0
-curl -fsSL https://raw.githubusercontent.com/data-and-agents/onedp/main/install.sh | sh -s -- --skill
-```
-
-`onedp --version` prints the installed version.
-
-[Cargo and manual downloads](#installation-alternatives) · [Set up the agent skill](#set-up-the-agent-skill)
+[Binary installer](#binary-installer) · [Other installation options](#installation-alternatives) · [Set up the agent skill](#set-up-the-agent-skill)
 
 ## Installation alternatives
+
+<a name="binary-installer"></a>
+<details>
+<summary>Binary installer</summary>
+
+`install.sh` downloads a prebuilt binary for Apple Silicon macOS or x86-64
+Linux, checks it against the release's `SHA256SUMS`, and puts `onedp` in
+`$HOME/.local/bin`. It stays an alternative until a release ships it with
+build provenance. Releases v0.1.0 to v0.3.0 do not include `install.sh` and
+have no provenance attestations. Their `SHA256SUMS` detects damaged downloads
+but does not prove who built the files.
+
+Starting with the first release that includes `install.sh`, download the
+installer from that release tag, not from `main`, and check it before running
+it. Replace `vX.Y.Z` with that release:
+
+```sh
+version=vX.Y.Z
+base="https://github.com/data-and-agents/onedp/releases/download/$version"
+curl -fsSLO "$base/install.sh"
+curl -fsSLO "$base/SHA256SUMS"
+gh attestation verify install.sh --repo data-and-agents/onedp \
+  --signer-workflow data-and-agents/onedp/.github/workflows/release.yml
+gh attestation verify SHA256SUMS --repo data-and-agents/onedp \
+  --signer-workflow data-and-agents/onedp/.github/workflows/release.yml
+grep "  install\.sh$" SHA256SUMS > install.sh.sums
+sha256sum -c install.sh.sums   # macOS: shasum -a 256 -c install.sh.sums
+sh install.sh --version "$version"
+```
+
+The attestations are signed by GitHub's Sigstore issuer for this repository's
+release workflow. They tie `install.sh` and `SHA256SUMS` to the workflow run
+and commit that built them. `SHA256SUMS` then authenticates the CLI and skill
+archives. `gh attestation verify` needs the GitHub CLI.
+
+The installer accepts `--version` to pin a release and `--skill` to install
+the matching agent skill. With `--skill`, it downloads and checks both
+archives before replacing the CLI or the skill, and it leaves a differing
+existing skill unchanged.
+
+</details>
 
 <a name="install-with-cargo"></a>
 <details>

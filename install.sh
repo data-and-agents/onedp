@@ -124,23 +124,39 @@ verify() {
     say "Verified SHA256 of $2"
 }
 
+# Fetch and validate every requested artifact before replacing anything.
 fetch "$base/$archive" "$tmp/$archive"
 verify "$tmp/$archive" "$archive"
 
 mkdir "$tmp/unpack"
-tar -xzf "$tmp/$archive" -C "$tmp/unpack" onedp || die "could not extract onedp from $archive"
+tar -xzf "$tmp/$archive" -C "$tmp/unpack" onedp || die "could not extract onedp from $archive. Nothing was installed."
 if [ ! -f "$tmp/unpack/onedp" ] || [ -L "$tmp/unpack/onedp" ]; then
-    die "archive $archive has no onedp binary"
+    die "archive $archive has no onedp binary. Nothing was installed."
+fi
+chmod 755 "$tmp/unpack/onedp"
+binary_version="$("$tmp/unpack/onedp" --version 2>/dev/null)" || die "$archive does not contain a working onedp binary for this platform. Nothing was installed."
+[ "$binary_version" = "onedp ${tag#v}" ] || die "$archive reports '$binary_version', expected 'onedp ${tag#v}'. Nothing was installed."
+
+if [ "$with_skill" = 1 ]; then
+    fetch "$base/$skill_archive" "$tmp/$skill_archive"
+    verify "$tmp/$skill_archive" "$skill_archive"
+    mkdir "$tmp/skill"
+    tar -xzf "$tmp/$skill_archive" -C "$tmp/skill" onedp/SKILL.md || die "could not extract SKILL.md from $skill_archive. Nothing was installed."
+    new_skill="$tmp/skill/onedp/SKILL.md"
+    if [ ! -f "$new_skill" ] || [ -L "$new_skill" ] || [ ! -s "$new_skill" ]; then
+        die "$skill_archive has no SKILL.md. Nothing was installed."
+    fi
 fi
 
-mkdir -p "$install_dir" || die "cannot create $install_dir"
-[ ! -d "$install_dir/onedp" ] || die "$install_dir/onedp is a directory"
+# Both artifacts are verified. Stage the binary next to its destination, then replace.
+mkdir -p "$install_dir" || die "cannot create $install_dir. Nothing was installed."
+[ ! -d "$install_dir/onedp" ] || die "$install_dir/onedp is a directory. Nothing was installed."
 staged="$install_dir/.onedp.install.$$"
-cp "$tmp/unpack/onedp" "$staged" || die "cannot write to $install_dir"
+cp "$tmp/unpack/onedp" "$staged" || die "cannot write to $install_dir. Nothing was installed."
 chmod 755 "$staged"
 mv -f "$staged" "$install_dir/onedp" || die "cannot replace $install_dir/onedp"
 staged=""
-say "Installed $("$install_dir/onedp" --version 2>/dev/null || echo onedp) to $install_dir/onedp"
+say "Installed $binary_version to $install_dir/onedp"
 
 case ":$PATH:" in
     *":$install_dir:"*) ;;
@@ -148,11 +164,6 @@ case ":$PATH:" in
 esac
 
 if [ "$with_skill" = 1 ]; then
-    fetch "$base/$skill_archive" "$tmp/$skill_archive"
-    verify "$tmp/$skill_archive" "$skill_archive"
-    mkdir "$tmp/skill"
-    tar -xzf "$tmp/$skill_archive" -C "$tmp/skill" onedp/SKILL.md || die "could not extract SKILL.md from $skill_archive"
-    new_skill="$tmp/skill/onedp/SKILL.md"
     dest_skill="$skill_dir/SKILL.md"
     if [ -e "$dest_skill" ]; then
         if cmp -s "$new_skill" "$dest_skill"; then
@@ -161,7 +172,7 @@ if [ "$with_skill" = 1 ]; then
             say "Agent skill at $dest_skill differs from $tag. Left it unchanged; compare it with $base/$skill_archive before replacing it."
         fi
     else
-        mkdir -p "$skill_dir" || die "cannot create $skill_dir"
+        mkdir -p "$skill_dir" || die "cannot create $skill_dir. onedp was installed, the skill was not."
         skill_staged="$skill_dir/.SKILL.md.install.$$"
         cp "$new_skill" "$skill_staged"
         mv -f "$skill_staged" "$dest_skill"
