@@ -3533,6 +3533,31 @@ fn text_above_hard_limit_hints_external_restore_only() {
 }
 
 #[test]
+fn empty_one_off_command_reports_missing_command() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    for args in [
+        &["--json", "run", "--", ""][..],
+        &["run", "--json", "--", ""][..],
+    ] {
+        let output = invoke(&root, args);
+        assert_eq!(output.status.code(), Some(1), "args={args:?}");
+        let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(err["error"]["reason"], "missing_command", "err={err}");
+        assert_eq!(
+            err["error"]["message"],
+            "before capture failed: set command to an executable followed by its arguments"
+        );
+        assert_eq!(
+            err["error"]["hint"],
+            "Pass an executable and its arguments after --."
+        );
+        assert!(err["error"]["run"]["before"].is_null());
+    }
+    assert_eq!(run(&root, &["log"]).lines().count(), 0);
+}
+
+#[test]
 fn timeout_survives_failed_after_capture_and_differs_from_exit_124() {
     let (_scratch, root) = fixture();
     run(&root, &["init", "--no-graph"]);
