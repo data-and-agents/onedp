@@ -1244,13 +1244,19 @@ fn read_config(db: &Connection, id: i64, packs: Option<&Path>) -> Result<Config>
     let mut text = Vec::new();
     pack::Payload::open(db, packs, &digest, size)?.copy_verified(&digest, &mut text)?;
     let config: Config = parse_config(&text)?;
-    if config.command.first().is_none_or(String::is_empty)
-        || config.command.iter().any(|arg| arg.contains('\0'))
-    {
+    if config.command.first().is_none_or(String::is_empty) {
         return Err(crate::AppError::error(
             crate::ErrorReason::MissingCommand,
             "set onedp.json command to an executable followed by its arguments",
             Some("Set command in onedp.json to an executable and its arguments.".into()),
+        )
+        .into());
+    }
+    if config.command.iter().any(|arg| arg.contains('\0')) {
+        return Err(crate::AppError::error(
+            crate::ErrorReason::InvalidConfig,
+            "onedp.json command contains an invalid argument",
+            Some("Remove NUL bytes from the command arguments in onedp.json.".into()),
         )
         .into());
     }

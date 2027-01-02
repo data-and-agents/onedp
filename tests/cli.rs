@@ -2936,3 +2936,48 @@ fn json_errors_emit_specific_reasons_and_safe_hints() {
         false,
     );
 }
+
+#[test]
+fn nul_argument_is_invalid_config_and_included_secret_hint_avoids_ignore() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    fs::write(
+        root.join("onedp.json"),
+        "{\"command\":[\"python3\",\"a\\u0000b\"]}\n",
+    )
+    .unwrap();
+    let output = invoke(&root, &["run", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(err["error"]["reason"], "invalid_config");
+    let message = err["error"]["message"].as_str().unwrap();
+    assert!(
+        !message.contains('\0'),
+        "NUL leaked into message: {message:?}"
+    );
+    assert!(!message.contains("a\\u0000b"));
+
+    fs::write(
+        root.join("onedp.json"),
+        "{\"command\":[],\"include\":[\".env\"]}\n",
+    )
+    .unwrap();
+    fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+    fs::write(root.join(".onedpignore"), ".env\n").unwrap();
+    for args in [&["preview", "--json"][..], &["snapshot", "--json"][..]] {
+        let output = invoke(&root, args);
+        assert_eq!(output.status.code(), Some(3), "args={args:?}");
+        let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(err["error"]["reason"], "likely_secret");
+        let hint = err["error"]["hint"].as_str().unwrap();
+        assert!(
+            hint.contains("winning include"),
+            "hint should name the include: {hint}"
+        );
+        assert!(
+            !hint.contains(".onedpignore"),
+            "hint still suggests ignore: {hint}"
+        );
+        assert!(!hint.contains("--allow-secret"));
+    }
+}
