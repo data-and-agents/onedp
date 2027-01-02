@@ -28,6 +28,7 @@ include = [
 description = "Local ETL pipeline snapshots, restore, and lineage"
 
 [dependencies]
+libc = "0.2"
 clap = { version = "4", features = ["derive"] }
 csv = "1.4.0"
 hex = "0.4"
@@ -36,7 +37,7 @@ image = { version = "0.25.10", default-features = false, features = ["jpeg", "pn
 iri-string = { version = "0.7.17", default-features = false }
 parquet = { version = "60.3.0", default-features = false }
 rusqlite = { version = "0.41", features = ["blob", "bundled"] }
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

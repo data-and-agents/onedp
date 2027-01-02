@@ -97,6 +97,8 @@ Use `onedp show SNAPSHOT PATH` to print verified UTF-8 text from catalog formats
 
 JSON error envelopes on stderr include a stable `error.reason` string (such as `snapshot_not_found`, `not_initialized`, `file_not_found`, `destination_exists`, or `likely_secret`) and, when a safe next step exists, an optional `error.hint`.
 
+`--timeout` accepts 1 to 604800 seconds and puts the child in its own process group. If `onedp` receives SIGINT or SIGTERM while waiting, it stops that group, still saves the after snapshot, and exits with 128 plus the signal. Without `--timeout`, the child stays in the caller process group. Pass `onedp run --timeout SECONDS` to terminate a hung child process group, still capture the after snapshot, and exit with code `124` (`timed_out: true` in `--json` and lineage). Pass `onedp run -- CMD ARGS` to run a one-off stage command without editing `onedp.json`.
+
 For schema 1 commands accept additional fields. Parse one complete JSON
 value from stdout. `snapshot` and `run` add `graph_warnings`, an array of saved
 IDs whose automatic indexing failed. Fix the graph issue and run
