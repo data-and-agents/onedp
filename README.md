@@ -18,77 +18,9 @@ cargo install onedp --locked
 onedp --version
 ```
 
-[Binary installer](#binary-installer) · [Other installation options](#installation-alternatives) · [Set up the agent skill](#set-up-the-agent-skill)
+[Installation alternatives](#installation-alternatives) · [Set up the agent skill](#set-up-the-agent-skill)
 
 ## Installation alternatives
-
-<a name="binary-installer"></a>
-<details>
-<summary>Binary installer</summary>
-
-`install.sh` downloads a prebuilt binary for Apple Silicon macOS or x86-64
-Linux, checks it against the release's `SHA256SUMS`, and puts `onedp` in
-`$HOME/.local/bin`. It stays an alternative until a release ships it with
-build provenance. Releases v0.1.0 to v0.3.0 do not include `install.sh` and
-have no provenance attestations. Their `SHA256SUMS` detects damaged downloads
-but does not prove who built the files.
-
-Starting with the first release that includes `install.sh`, install the
-[GitHub CLI](https://cli.github.com/) and sign in with `gh auth login`.
-`gh attestation verify` needs a logged-in `gh`. Replace `vX.Y.Z` with that
-release and paste the whole block. It downloads the installer from that release
-tag into a temporary directory and runs it only if every check passes:
-
-```sh
-(
-set -eu
-version=vX.Y.Z
-dir="$(mktemp -d)"
-trap 'rm -rf "$dir"' EXIT
-cd "$dir"
-base="https://github.com/data-and-agents/onedp/releases/download/$version"
-curl -fsSLO "$base/install.sh" -O "$base/SHA256SUMS"
-for file in install.sh SHA256SUMS; do
-  gh attestation verify "$file" --repo data-and-agents/onedp \
-    --signer-workflow data-and-agents/onedp/.github/workflows/release.yml \
-    --source-ref "refs/tags/$version"
-done
-awk '$2 == "install.sh"' SHA256SUMS > install.sh.sums
-[ -s install.sh.sums ]
-if [ "$(uname -s)" = Darwin ]; then
-  shasum -a 256 -c install.sh.sums
-else
-  sha256sum -c install.sh.sums
-fi
-sh install.sh --version "$version"
-)
-```
-
-The attestations are signed by GitHub's Sigstore issuer for this repository's
-release workflow. They tie `install.sh` and `SHA256SUMS` to the workflow run
-and the release tag that built them. `SHA256SUMS` then authenticates the CLI
-and skill archives.
-
-The installer accepts `--version` to pin a release and `--skill` to install
-the matching agent skill. With `--skill`, it downloads and checks both
-archives and stages both files before replacing the CLI or the skill. It leaves
-a differing existing skill unchanged.
-
-</details>
-
-<a name="install-with-cargo"></a>
-<details>
-<summary>Install with Cargo</summary>
-
-Install stable Rust and Cargo via [rustup](https://rustup.rs/) and a C compiler
-for SQLite.
-
-```sh
-cargo install onedp --locked
-onedp --version
-```
-
-</details>
 
 <a name="prebuilt-binaries-and-checksums"></a>
 <details>
@@ -100,6 +32,15 @@ Before extracting an archive, run `shasum -a 256 ARCHIVE` on macOS or
 `sha256sum ARCHIVE` on Linux, replacing `ARCHIVE` with its filename. Check that
 the digest matches the entry for that filename in `SHA256SUMS`. Extract the
 verified archive and place `onedp` in a directory on your `PATH`.
+
+For releases with build provenance attestations, sign in to the
+[GitHub CLI](https://cli.github.com/) and verify the archive:
+
+```sh
+gh attestation verify ARCHIVE --repo data-and-agents/onedp --signer-workflow data-and-agents/onedp/.github/workflows/release.yml
+```
+
+Releases v0.1.0 to v0.3.0 have no attestations.
 
 The macOS binary is ad hoc signed. If Gatekeeper blocks it,
 [install from source](#install-from-source).

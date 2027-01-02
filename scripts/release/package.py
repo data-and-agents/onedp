@@ -154,7 +154,7 @@ def package_skill(out):
 
 def checksums(out):
     lines = []
-    names = [p for p in out.iterdir() if p.name.endswith(".tar.gz") or p.name == "install.sh"]
+    names = [p for p in out.iterdir() if p.name.endswith(".tar.gz")]
     for path in sorted(names, key=lambda p: p.name):
         lines.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}")
     (out / "SHA256SUMS").write_text("\n".join(lines) + "\n")
