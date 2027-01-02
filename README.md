@@ -98,6 +98,8 @@ Start a new session after installing the skill. In Codex, select it with
 | --- | --- |
 | `onedp log` | Find snapshot IDs. |
 | `onedp diff 1 2` | Compare saved files using your IDs. |
+| `onedp show 1 process.py` | Print verified UTF-8 text of one saved file. |
+| `onedp diff 1 2 --text --path process.py` | Show a size-capped unified text diff for one file. |
 | `onedp restore 1 --to ../recovered` | Restore to a new path outside any initialized pipeline. |
 
 [File recovery](docs/onedp-local.md) · [Dataset evidence](docs/onedp-graph.md)

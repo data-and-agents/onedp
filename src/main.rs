@@ -3,7 +3,7 @@ use pipeline::{Pipeline, Version};
 use serde::Serialize;
 use std::{
     env, fmt,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::PathBuf,
     process::ExitCode,
 };
@@ -12,6 +12,7 @@ mod graph;
 mod manifest;
 mod pack;
 mod pipeline;
+mod textdiff;
 mod tree;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -44,27 +45,97 @@ impl ErrorKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum ErrorReason {
+    Error,
+    InvalidUsage,
+    NotInitialized,
+    NoSnapshots,
+    SnapshotNotFound,
+    FileNotFound,
+    DestinationExists,
+    RestoreInsidePipeline,
+    LikelySecret,
+    InvalidConfig,
+    MissingCommand,
+    InvalidPath,
+    ReservedPath,
+    SizeLimit,
+    InvalidDeclaration,
+    BinaryFile,
+    FileTooLarge,
+}
+
+impl ErrorReason {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::InvalidUsage => "invalid_usage",
+            Self::NotInitialized => "not_initialized",
+            Self::NoSnapshots => "no_snapshots",
+            Self::SnapshotNotFound => "snapshot_not_found",
+            Self::FileNotFound => "file_not_found",
+            Self::DestinationExists => "destination_exists",
+            Self::RestoreInsidePipeline => "restore_inside_pipeline",
+            Self::LikelySecret => "likely_secret",
+            Self::InvalidConfig => "invalid_config",
+            Self::MissingCommand => "missing_command",
+            Self::InvalidPath => "invalid_path",
+            Self::ReservedPath => "reserved_path",
+            Self::SizeLimit => "size_limit",
+            Self::InvalidDeclaration => "invalid_declaration",
+            Self::BinaryFile => "binary_file",
+            Self::FileTooLarge => "file_too_large",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct AppError {
     pub kind: ErrorKind,
+    pub reason: ErrorReason,
     pub message: String,
+    pub hint: Option<String>,
     pub run: Option<pipeline::RunFailure>,
 }
 
 #[allow(dead_code)]
 impl AppError {
-    pub(crate) fn usage(message: impl Into<String>) -> Self {
+    pub(crate) fn error(
+        reason: ErrorReason,
+        message: impl Into<String>,
+        hint: Option<String>,
+    ) -> Self {
         Self {
-            kind: ErrorKind::Usage,
+            kind: ErrorKind::Generic,
+            reason,
             message: message.into(),
+            hint,
             run: None,
         }
     }
 
-    pub(crate) fn refused(message: impl Into<String>) -> Self {
+    pub(crate) fn usage(message: impl Into<String>) -> Self {
+        Self {
+            kind: ErrorKind::Usage,
+            reason: ErrorReason::InvalidUsage,
+            message: message.into(),
+            hint: None,
+            run: None,
+        }
+    }
+
+    pub(crate) fn refused(
+        reason: ErrorReason,
+        message: impl Into<String>,
+        hint: Option<String>,
+    ) -> Self {
         Self {
             kind: ErrorKind::Refused,
+            reason,
             message: message.into(),
+            hint,
             run: None,
         }
     }
@@ -104,6 +175,15 @@ enum Command {
         /// Simulate allowing likely secrets for this preview only.
         #[arg(long)]
         allow_secret: bool,
+        /// Start strictly after this logical path (in UTF-8 byte order).
+        #[arg(long, default_value = "")]
+        after: String,
+        /// Maximum number of entries to print. Omit to return every entry. Refusals are never hidden.
+        #[arg(long, conflicts_with = "all")]
+        limit: Option<u32>,
+        /// Print all preview entries.
+        #[arg(long)]
+        all: bool,
     },
     /// Save the current pipeline files and update the graph if enabled.
     Snapshot {
@@ -114,18 +194,46 @@ enum Command {
         allow_secret: bool,
     },
     /// List changes since the latest snapshot.
-    Status,
+    Status {
+        #[command(flatten)]
+        page: OutputPage,
+    },
     /// List recent snapshots, newest first.
     Log {
         #[arg(short = 'n', long, default_value_t = 20)]
         limit: u32,
+    },
+    /// Print verified UTF-8 text of one file from a snapshot.
+    Show {
+        /// Snapshot number.
+        snapshot: i64,
+        /// Pipeline-relative logical path.
+        path: String,
+        /// Maximum file size in bytes (up to 1048576).
+        #[arg(long, default_value_t = pipeline::DEFAULT_TEXT_MAX_BYTES)]
+        max_bytes: u64,
+        /// Allow reading files that match the built-in secret deny list.
+        #[arg(long)]
+        allow_secret: bool,
     },
     /// Compare two snapshots, or compare the latest snapshot with current files.
     Diff {
         from: Option<i64>,
         to: Option<i64>,
         #[command(flatten)]
-        page: Page,
+        page: OutputPage,
+        /// Emit a size-capped unified text diff for one file (requires --path).
+        #[arg(long, requires = "path")]
+        text: bool,
+        /// Pipeline-relative file path to diff when using --text.
+        #[arg(long, requires = "text")]
+        path: Option<String>,
+        /// Maximum file size in bytes for --text (up to 1048576).
+        #[arg(long, default_value_t = pipeline::DEFAULT_TEXT_MAX_BYTES)]
+        max_bytes: u64,
+        /// Allow reading files that match the built-in secret deny list.
+        #[arg(long)]
+        allow_secret: bool,
     },
     /// Export a snapshot, or recover one file, to a new destination.
     Restore {
@@ -174,6 +282,29 @@ struct Page {
     limit: Option<u32>,
 }
 
+#[derive(clap::Args)]
+struct OutputPage {
+    /// Start strictly after this logical path (in UTF-8 byte order).
+    #[arg(long, default_value = "")]
+    after: String,
+    /// Maximum number of entries to print. Omit to return every entry.
+    #[arg(long, conflicts_with = "all")]
+    limit: Option<u32>,
+    /// Print all entries without the default cap.
+    #[arg(long)]
+    all: bool,
+}
+
+impl OutputPage {
+    fn effective_limit(&self) -> Option<u32> {
+        if self.all {
+            None
+        } else {
+            self.limit
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct Envelope<T: Serialize> {
     schema_version: u32,
@@ -216,10 +347,65 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    if let Command::Preview { allow_secret } = command {
-        let preview = Pipeline::preview(&cwd, allow_secret)?;
+    if let Command::Preview {
+        allow_secret,
+        after,
+        limit,
+        all,
+    } = command
+    {
+        let mut preview = Pipeline::preview(&cwd, allow_secret)?;
+        let total_entries = preview.entries.len();
+        preview
+            .entries
+            .retain(|entry| entry.path.as_str() > after.as_str());
+        let candidates = preview.entries.len();
+        let cap = if all { None } else { limit.map(|n| n as usize) };
+        let mut next_after = None;
+        let truncated = if let Some(cap) = cap {
+            if candidates > cap && cap > 0 {
+                let window_end = preview.entries[cap - 1].path.clone();
+                let mut kept = Vec::new();
+                for (index, entry) in preview.entries.into_iter().enumerate() {
+                    if index < cap || entry.action == tree::Action::Refuse {
+                        kept.push(entry);
+                    }
+                }
+                let truncated = kept.len() < candidates;
+                preview.entries = kept;
+                next_after = Some(window_end);
+                truncated
+            } else if cap == 0 && candidates > 0 {
+                let kept: Vec<_> = preview
+                    .entries
+                    .into_iter()
+                    .filter(|entry| entry.action == tree::Action::Refuse)
+                    .collect();
+                let truncated = kept.len() < candidates;
+                preview.entries = kept;
+                truncated
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         if json {
-            write_json(&mut out, &preview)?;
+            let mut body = serde_json::json!({
+                "entries": preview.entries,
+                "files": preview.files,
+                "bytes": preview.bytes,
+                "refused": preview.refused,
+                "allow_secret": preview.allow_secret,
+                "total_entries": total_entries,
+                "truncated": truncated,
+            });
+            if truncated {
+                if let Some(next_after) = next_after {
+                    body["next_after"] = serde_json::json!(next_after);
+                }
+            }
+            write_json(&mut out, body)?;
         } else {
             for entry in &preview.entries {
                 let action = match entry.action {
@@ -228,12 +414,12 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
                     tree::Action::Prune => "prune",
                     tree::Action::Refuse => "refuse",
                 };
-                write!(out, "{action}\t{:?}\t{}", entry.path, entry.reason)?;
+                write!(out, "{action}	{:?}	{}", entry.path, entry.reason)?;
                 if let Some(size) = entry.size {
-                    write!(out, "\t{size} bytes")?;
+                    write!(out, "	{size} bytes")?;
                 }
                 if entry.likely_secret {
-                    write!(out, "\tlikely secret")?;
+                    write!(out, "	likely secret")?;
                 }
                 writeln!(out)?;
             }
@@ -242,9 +428,32 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
                 "{} files, {} bytes, {} refused",
                 preview.files, preview.bytes, preview.refused
             )?;
+            if truncated {
+                let _ = writeln!(
+                    io::stderr(),
+                    "onedp: showing {} of {} preview entries (pass --all for all entries)",
+                    preview.entries.len(),
+                    total_entries
+                );
+            }
         }
         if preview.refused != 0 {
-            return Err(AppError::refused("capture would refuse likely secrets; review the preview and remove them from capture").into());
+            return Err(AppError::refused(
+                ErrorReason::LikelySecret,
+                "capture would refuse likely secrets; review the preview and remove them from capture",
+                Some(
+                    if preview
+                        .entries
+                        .iter()
+                        .any(|entry| entry.action == tree::Action::Refuse && entry.reason == "config_include")
+                    {
+                        "Inspect the winning include in onedp.json or move the file outside the pipeline.".into()
+                    } else {
+                        "Add secret paths to .onedpignore or move them outside the pipeline.".into()
+                    },
+                ),
+            )
+            .into());
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -275,39 +484,63 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
                 writeln!(out, "{id}")?;
             }
         }
-        Command::Status => {
+        Command::Status { page } => {
             let head = pipeline.head()?;
+            let cap = page.effective_limit();
+            let mut total: u64 = 0;
+            let mut after_total: u64 = 0;
+            let mut changes = Vec::new();
+            let mut last_path: Option<String> = None;
+            pipeline.diff(head, None, "", None, |p, a, b| {
+                total += 1;
+                if p > page.after.as_str() {
+                    after_total += 1;
+                    if cap.is_none_or(|n| (changes.len() as u32) < n) {
+                        last_path = Some(p.to_owned());
+                        changes.push(record_change(p, a, b));
+                    }
+                }
+            })?;
+            let truncated = (changes.len() as u64) < after_total;
             if json {
-                let mut changes = Vec::new();
-                pipeline.diff(head, None, "", None, |p, a, b| {
-                    changes.push(record_change(p, a, b));
-                })?;
-                write_json(
-                    &mut out,
-                    serde_json::json!({
-                        "head": head,
-                        "clean": changes.is_empty(),
-                        "changes": changes,
-                    }),
-                )?;
+                let mut body = serde_json::json!({
+                    "head": head,
+                    "clean": total == 0,
+                    "total": total,
+                    "truncated": truncated,
+                    "changes": changes,
+                });
+                if truncated {
+                    if let Some(next_after) = last_path {
+                        body["next_after"] = serde_json::json!(next_after);
+                    }
+                }
+                write_json(&mut out, body)?;
             } else {
                 match head {
                     Some(id) => writeln!(out, "Snapshot {id}")?,
                     None => writeln!(out, "No snapshots")?,
                 }
-                let mut write_err = None;
-                let count = pipeline.diff(head, None, "", None, |p, a, b| {
-                    if write_err.is_none() {
-                        if let Err(err) = write_change(&mut out, p, a, b, false) {
-                            write_err = Some(err);
-                        }
-                    }
-                })?;
-                if let Some(err) = write_err {
-                    return Err(err.into());
+                for change in &changes {
+                    write_change(
+                        &mut out,
+                        &change.path,
+                        change.old.as_ref(),
+                        change.new.as_ref(),
+                        false,
+                    )?;
                 }
-                if count == 0 {
+                if total == 0 {
                     writeln!(out, "Working tree clean")?;
+                }
+                if truncated {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "onedp: showing {} of {} changes (pass --all or --after {:?} for more)",
+                        changes.len(),
+                        total,
+                        last_path.as_deref().unwrap_or("")
+                    );
                 }
             }
         }
@@ -325,22 +558,50 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
                 }
             }
         }
-        Command::Diff { from, to, page } => {
-            let resolved_from = from.or(pipeline.head()?);
+        Command::Show {
+            snapshot,
+            path,
+            max_bytes,
+            allow_secret,
+        } => {
+            let shown = pipeline.show(snapshot, &path, max_bytes, allow_secret)?;
             if json {
-                let mut changes = Vec::new();
-                pipeline.diff(resolved_from, to, &page.after, page.limit, |p, a, b| {
-                    changes.push(record_change(p, a, b));
-                })?;
                 write_json(
                     &mut out,
                     serde_json::json!({
-                        "from": resolved_from,
-                        "to": to,
-                        "changes": changes,
+                        "snapshot": snapshot,
+                        "path": path,
+                        "digest": shown.version.digest,
+                        "size": shown.version.size,
+                        "executable": shown.version.executable,
+                        "content": shown.content,
                     }),
                 )?;
             } else {
+                write_human_text(&mut out, &shown.content)?;
+            }
+        }
+        Command::Diff {
+            from,
+            to,
+            page,
+            text,
+            path,
+            max_bytes,
+            allow_secret,
+        } => {
+            let resolved_from = from.or(pipeline.head()?);
+            if text {
+                let path = path.expect("clap requires --path with --text");
+                let outcome =
+                    pipeline.diff_text(resolved_from, to, &path, max_bytes, allow_secret)?;
+                if json {
+                    write_json(&mut out, &outcome)?;
+                } else {
+                    write_human_text(&mut out, &outcome.diff)?;
+                }
+            } else if !json && (page.limit.is_some() || page.all) {
+                // Preserve strict streaming bound when --limit is explicitly requested in human mode.
                 let mut write_err = None;
                 pipeline.diff(resolved_from, to, &page.after, page.limit, |p, a, b| {
                     if write_err.is_none() {
@@ -351,6 +612,53 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
                 })?;
                 if let Some(err) = write_err {
                     return Err(err.into());
+                }
+            } else {
+                let cap = page.effective_limit();
+                let mut total: u64 = 0;
+                let mut changes = Vec::new();
+                let mut last_path: Option<String> = None;
+                pipeline.diff(resolved_from, to, &page.after, None, |p, a, b| {
+                    total += 1;
+                    if cap.is_none_or(|n| (changes.len() as u32) < n) {
+                        last_path = Some(p.to_owned());
+                        changes.push(record_change(p, a, b));
+                    }
+                })?;
+                let truncated = (changes.len() as u64) < total;
+                if json {
+                    let mut body = serde_json::json!({
+                        "from": resolved_from,
+                        "to": to,
+                        "total": total,
+                        "truncated": truncated,
+                        "changes": changes,
+                    });
+                    if truncated {
+                        if let Some(next_after) = last_path {
+                            body["next_after"] = serde_json::json!(next_after);
+                        }
+                    }
+                    write_json(&mut out, body)?;
+                } else {
+                    for change in &changes {
+                        write_change(
+                            &mut out,
+                            &change.path,
+                            change.old.as_ref(),
+                            change.new.as_ref(),
+                            true,
+                        )?;
+                    }
+                    if truncated {
+                        let _ = writeln!(
+                            io::stderr(),
+                            "onedp: showing {} of {} changes (pass --all or --after {:?} for more)",
+                            changes.len(),
+                            total,
+                            last_path.as_deref().unwrap_or("")
+                        );
+                    }
                 }
             }
         }
@@ -427,6 +735,20 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn write_human_text(out: &mut impl Write, text: &str) -> io::Result<()> {
+    if !io::stdout().is_terminal() {
+        return out.write_all(text.as_bytes());
+    }
+    for ch in text.chars() {
+        if ch == '\n' || ch == '\t' || !ch.is_control() {
+            write!(out, "{ch}")?;
+        } else {
+            write!(out, "\\u{{{:x}}}", ch as u32)?;
+        }
+    }
+    Ok(())
+}
+
 fn record_change(path: &str, old: Option<&Version>, new: Option<&Version>) -> Change {
     let kind = match (old, new) {
         (None, Some(_)) => "added",
@@ -485,15 +807,25 @@ fn is_broken_pipe(error: &(dyn std::error::Error + 'static)) -> bool {
     error.source().is_some_and(is_broken_pipe)
 }
 
-fn print_json_error(kind: ErrorKind, message: &str, run: Option<&pipeline::RunFailure>) {
+fn print_json_error(
+    kind: ErrorKind,
+    reason: ErrorReason,
+    message: &str,
+    hint: Option<&str>,
+    run: Option<&pipeline::RunFailure>,
+) {
     let mut report = serde_json::json!({
         "schema_version": JSON_SCHEMA_VERSION,
         "error": {
             "code": kind.exit_code(),
             "kind": kind.as_str(),
+            "reason": reason.as_str(),
             "message": message,
         }
     });
+    if let Some(hint) = hint {
+        report["error"]["hint"] = serde_json::json!(hint);
+    }
     if let Some(run) = run {
         report["error"]["run"] = serde_json::json!(run);
         if matches!(run.phase, "after" | "wait") {
@@ -518,7 +850,13 @@ fn main() -> ExitCode {
                     clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
                 )
             {
-                print_json_error(ErrorKind::Usage, error.to_string().trim_end(), None);
+                print_json_error(
+                    ErrorKind::Usage,
+                    ErrorReason::InvalidUsage,
+                    error.to_string().trim_end(),
+                    None,
+                    None,
+                );
                 return ExitCode::from(ErrorKind::Usage.exit_code());
             }
             error.exit();
@@ -533,8 +871,16 @@ fn main() -> ExitCode {
             }
             let app = error.downcast_ref::<AppError>();
             let kind = app.map_or(ErrorKind::Generic, |e| e.kind);
+            let reason = app.map_or(ErrorReason::Error, |e| e.reason);
+            let hint = app.and_then(|e| e.hint.as_deref());
             if json {
-                print_json_error(kind, &error.to_string(), app.and_then(|e| e.run.as_ref()));
+                print_json_error(
+                    kind,
+                    reason,
+                    &error.to_string(),
+                    hint,
+                    app.and_then(|e| e.run.as_ref()),
+                );
             } else {
                 let _ = writeln!(io::stderr(), "onedp: {error}");
             }

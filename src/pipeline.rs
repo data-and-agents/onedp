@@ -29,6 +29,8 @@ const MAX_TREE: u64 = 1 << 30;
 const MAX_CATALOG: u64 = 4 << 30;
 const MAX_CONFIG: u64 = 64 << 10;
 const MAX_MESSAGE: usize = 4096;
+pub(crate) const DEFAULT_TEXT_MAX_BYTES: u64 = 64 << 10;
+pub(crate) const HARD_TEXT_MAX_BYTES: u64 = 1 << 20;
 
 const SCHEMA: &str = "
     CREATE TABLE snapshots (
@@ -177,8 +179,12 @@ impl Declaration {
             if value.as_ref().is_some_and(|s| {
                 s.trim().is_empty() || s.len() > limit || s.chars().any(char::is_control)
             }) {
-                return Err(format!(
-                    "run declaration must be nonblank, single-line and at most {limit} bytes"
+                return Err(crate::AppError::error(
+                    crate::ErrorReason::InvalidDeclaration,
+                    format!(
+                        "run declaration must be nonblank, single-line and at most {limit} bytes"
+                    ),
+                    None,
                 )
                 .into());
             }
@@ -196,6 +202,22 @@ pub(crate) struct Preview {
     pub allow_secret: bool,
 }
 
+pub(crate) struct SavedText {
+    pub version: Version,
+    pub content: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct TextDiffOutcome {
+    pub from: Option<i64>,
+    pub to: Option<i64>,
+    pub path: String,
+    pub kind: &'static str,
+    pub old: Option<Version>,
+    pub new: Option<Version>,
+    pub diff: String,
+}
+
 pub(crate) struct RunOutcome {
     pub before: i64,
     pub after: i64,
@@ -211,13 +233,22 @@ pub(crate) struct RunFailure {
     pub before: Option<i64>,
     pub exit_code: Option<i32>,
     pub graph_warnings: Vec<i64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub timed_out: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
 }
 
 impl RunFailure {
     fn error(&self, cause: Box<dyn std::error::Error>) -> crate::AppError {
-        let kind = cause
-            .downcast_ref::<crate::AppError>()
-            .map_or(crate::ErrorKind::Generic, |e| e.kind);
+        let app = cause.downcast_ref::<crate::AppError>();
+        let kind = app.map_or(crate::ErrorKind::Generic, |e| e.kind);
+        let reason = app.map_or(crate::ErrorReason::Error, |e| e.reason);
+        let hint = if self.before.is_none() {
+            app.and_then(|e| e.hint.clone())
+        } else {
+            None
+        };
         let message = match (self.before, self.exit_code) {
             (Some(id), Some(code)) => format!(
                 "before snapshot {id} saved, child exited {code}, after capture failed: {cause}. Inspect live outputs before retrying"
@@ -227,7 +258,9 @@ impl RunFailure {
         };
         crate::AppError {
             kind,
+            reason,
             message,
+            hint,
             run: Some(self.clone()),
         }
     }
@@ -401,7 +434,12 @@ impl Pipeline {
                 .into());
             }
         }
-        Err("no pipeline found. Run onedp init in the pipeline directory".into())
+        Err(crate::AppError::error(
+            crate::ErrorReason::NotInitialized,
+            "no pipeline found. Run onedp init in the pipeline directory",
+            Some("Run onedp init in the pipeline directory.".into()),
+        )
+        .into())
     }
 
     pub(crate) fn preview(cwd: &Path, allow_secret: bool) -> Result<Preview> {
@@ -694,6 +732,8 @@ impl Pipeline {
             before: None,
             exit_code: None,
             graph_warnings: Vec::new(),
+            timed_out: false,
+            timeout_secs: None,
         };
         let declared = declaration.checked().map_err(|e| progress.error(e))?;
         if let Some(ref cmd) = override_command {
@@ -750,6 +790,8 @@ impl Pipeline {
         };
         progress.phase = "after";
         progress.exit_code = Some(exit_code);
+        progress.timed_out = timed_out;
+        progress.timeout_secs = timed_out.then_some(timeout_secs).flatten();
         let (after, ()) = self
             .capture(&message, Some(&evidence), allow_secret, |_, _, _| Ok(()))
             .map_err(|e| progress.error(e))?;
@@ -852,6 +894,182 @@ impl Pipeline {
         Ok(count)
     }
 
+    pub(crate) fn show(
+        &self,
+        snapshot: i64,
+        path: &str,
+        max_bytes: u64,
+        allow_secret: bool,
+    ) -> Result<SavedText> {
+        validate_text_request(path, max_bytes, allow_secret)?;
+        check_snapshot(&self.db, snapshot)?;
+        let version = lookup(&self.db, self.merkle, snapshot, path)?.ok_or_else(|| {
+            crate::AppError::error(
+                crate::ErrorReason::FileNotFound,
+                format!("path {path:?} not found in snapshot {snapshot}"),
+                Some(format!("Run onedp lineage {snapshot} to list saved paths.")),
+            )
+        })?;
+        self.read_verified_text(path, version, max_bytes)
+    }
+
+    pub(crate) fn diff_text(
+        &self,
+        from: Option<i64>,
+        to: Option<i64>,
+        path: &str,
+        max_bytes: u64,
+        allow_secret: bool,
+    ) -> Result<TextDiffOutcome> {
+        validate_text_request(path, max_bytes, allow_secret)?;
+        for id in [from, to].into_iter().flatten() {
+            check_snapshot(&self.db, id)?;
+        }
+        let old = match from {
+            Some(id) => match lookup(&self.db, self.merkle, id, path)? {
+                Some(version) => Some(self.read_verified_text(path, version, max_bytes)?),
+                None => None,
+            },
+            None => None,
+        };
+        let new = match to {
+            Some(id) => match lookup(&self.db, self.merkle, id, path)? {
+                Some(version) => Some(self.read_verified_text(path, version, max_bytes)?),
+                None => None,
+            },
+            None => self.read_working_text(path, max_bytes)?,
+        };
+        if old.is_none() && new.is_none() {
+            let hint = from.map(|id| format!("Run onedp lineage {id} to list saved paths."));
+            return Err(crate::AppError::error(
+                crate::ErrorReason::FileNotFound,
+                format!("path {path:?} not found in either compared side"),
+                hint,
+            )
+            .into());
+        }
+        let (kind, old_label, new_label, old_text, new_text) = match (&old, &new) {
+            (None, Some(n)) => (
+                "added",
+                "/dev/null".to_owned(),
+                format!("b/{path}"),
+                "",
+                n.content.as_str(),
+            ),
+            (Some(o), None) => (
+                "deleted",
+                format!("a/{path}"),
+                "/dev/null".to_owned(),
+                o.content.as_str(),
+                "",
+            ),
+            (Some(o), Some(n)) if o.version == n.version => (
+                "unchanged",
+                format!("a/{path}"),
+                format!("b/{path}"),
+                o.content.as_str(),
+                n.content.as_str(),
+            ),
+            (Some(o), Some(n)) => (
+                "modified",
+                format!("a/{path}"),
+                format!("b/{path}"),
+                o.content.as_str(),
+                n.content.as_str(),
+            ),
+            (None, None) => unreachable!(),
+        };
+        let diff = if kind == "unchanged" {
+            String::new()
+        } else {
+            crate::textdiff::unified_diff(&old_label, &new_label, old_text, new_text, 3)
+        };
+        Ok(TextDiffOutcome {
+            from,
+            to,
+            path: path.to_owned(),
+            kind,
+            old: old.map(|s| s.version),
+            new: new.map(|s| s.version),
+            diff,
+        })
+    }
+
+    fn read_verified_text(
+        &self,
+        path: &str,
+        version: Version,
+        max_bytes: u64,
+    ) -> Result<SavedText> {
+        if version.size > max_bytes {
+            return Err(crate::AppError::error(
+                crate::ErrorReason::FileTooLarge,
+                format!(
+                    "path {path:?} ({} bytes) exceeds text limit of {max_bytes} bytes",
+                    version.size
+                ),
+                Some(if version.size > HARD_TEXT_MAX_BYTES {
+                    "Restore the file to a fresh path outside the pipeline.".into()
+                } else {
+                    format!(
+                        "Pass --max-bytes {} (up to {HARD_TEXT_MAX_BYTES}) or use onedp restore.",
+                        version.size.min(HARD_TEXT_MAX_BYTES)
+                    )
+                }),
+            )
+            .into());
+        }
+        let mut bytes = Vec::with_capacity(usize::try_from(version.size)?);
+        self.evidence_blob(&version)?
+            .copy_verified(&version.digest, &mut bytes)?;
+        let content = decode_utf8_text(path, bytes)?;
+        Ok(SavedText { version, content })
+    }
+
+    fn read_working_text(&self, path: &str, max_bytes: u64) -> Result<Option<SavedText>> {
+        let Some(file) = tree::open_working_file(&self.root, path)? else {
+            return Ok(None);
+        };
+        let fmeta = file.metadata()?;
+        if !fmeta.is_file() {
+            return Ok(None);
+        }
+        if fmeta.len() > max_bytes {
+            return Err(crate::AppError::error(
+                crate::ErrorReason::FileTooLarge,
+                format!("path {path:?} ({} bytes) exceeds text limit of {max_bytes} bytes", fmeta.len()),
+                Some(if fmeta.len() > HARD_TEXT_MAX_BYTES {
+                    "Restore the file to a fresh path outside the pipeline.".into()
+                } else {
+                    format!(
+                        "Pass --max-bytes {} (up to {HARD_TEXT_MAX_BYTES}) or inspect the file directly.",
+                        fmeta.len().min(HARD_TEXT_MAX_BYTES)
+                    )
+                }),
+            )
+            .into());
+        }
+        let mut bytes = Vec::new();
+        file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(crate::AppError::error(
+                crate::ErrorReason::FileTooLarge,
+                format!("path {path:?} exceeds text limit of {max_bytes} bytes"),
+                None,
+            )
+            .into());
+        }
+        let mut hash = Sha256::new();
+        hash.update(&bytes);
+        let version = Version {
+            digest: hex::encode(hash.finalize()),
+            size: bytes.len() as u64,
+            executable: fmeta.permissions().mode() & 0o111 != 0,
+        };
+        let content = decode_utf8_text(path, bytes)?;
+        Ok(Some(SavedText { version, content }))
+    }
+
     pub(crate) fn log(&self, limit: u32) -> Result<Vec<Snapshot>> {
         let mut query = self.db.prepare(
             "SELECT id, parent, created_at, message, run FROM snapshots ORDER BY id DESC LIMIT ?1",
@@ -869,10 +1087,13 @@ impl Pipeline {
             .db
             .prepare("SELECT id, parent, created_at, message, run FROM snapshots WHERE id = ?1")?;
         let mut rows = query.query([id])?;
-        snapshot(
-            rows.next()?
-                .ok_or_else(|| format!("unknown snapshot {id}"))?,
-        )
+        snapshot(rows.next()?.ok_or_else(|| {
+            crate::AppError::error(
+                crate::ErrorReason::SnapshotNotFound,
+                format!("unknown snapshot {id}"),
+                Some("Run onedp log to list available snapshot IDs.".into()),
+            )
+        })?)
     }
 
     pub(crate) fn lineage(
@@ -904,8 +1125,14 @@ impl Pipeline {
     }
 
     pub(crate) fn require_snapshot(&self, id: Option<i64>) -> Result<i64> {
-        id.or(head(&self.db)?)
-            .ok_or_else(|| "no snapshots yet".into())
+        id.or(head(&self.db)?).ok_or_else(|| {
+            crate::AppError::error(
+                crate::ErrorReason::NoSnapshots,
+                "no snapshots yet",
+                Some("Run onedp snapshot to create the first snapshot.".into()),
+            )
+            .into()
+        })
     }
 
     pub(crate) fn restore(
@@ -919,9 +1146,13 @@ impl Pipeline {
         let parent_fd = tree::directory(&parent)?;
         let name = destination.file_name().expect("validated destination");
         if destination.symlink_metadata().is_ok() {
-            return Err(format!(
-                "restore destination already exists: {}",
-                destination.display()
+            return Err(crate::AppError::error(
+                crate::ErrorReason::DestinationExists,
+                format!(
+                    "restore destination already exists: {}",
+                    destination.display()
+                ),
+                Some("Choose a new path with --to <path>.".into()),
             )
             .into());
         }
@@ -930,10 +1161,20 @@ impl Pipeline {
         check_snapshot(&self.db, id)?;
         if let Some(path) = path {
             if !tree::valid_path(path) {
-                return Err(format!("invalid snapshot path {path:?}").into());
+                return Err(crate::AppError::error(
+                    crate::ErrorReason::InvalidPath,
+                    format!("invalid snapshot path {path:?}"),
+                    None,
+                )
+                .into());
             }
-            let version = lookup(&self.db, self.merkle, id, path)?
-                .ok_or_else(|| format!("path {path:?} not found in snapshot {id}"))?;
+            let version = lookup(&self.db, self.merkle, id, path)?.ok_or_else(|| {
+                crate::AppError::error(
+                    crate::ErrorReason::FileNotFound,
+                    format!("path {path:?} not found in snapshot {id}"),
+                    Some(format!("Run onedp lineage {id} to list saved paths.")),
+                )
+            })?;
             let stage = tempfile::Builder::new()
                 .prefix(".onedp-restore-")
                 .permissions(fs::Permissions::from_mode(0o700))
@@ -1016,7 +1257,12 @@ impl Pipeline {
             .file_name()
             .ok_or("restore needs a new directory name")?;
         if name.to_str().is_some_and(tree::reserved) {
-            return Err("restore destination is reserved".into());
+            return Err(crate::AppError::error(
+                crate::ErrorReason::ReservedPath,
+                "restore destination is reserved",
+                None,
+            )
+            .into());
         }
         let parent = path
             .parent()
@@ -1026,12 +1272,65 @@ impl Pipeline {
         check_directory(&parent)?;
         for ancestor in parent.ancestors() {
             if tree::marked(ancestor)? || tree::legacy(ancestor)? {
-                return Err("choose a restore destination outside initialized repositories".into());
+                return Err(crate::AppError::error(
+                    crate::ErrorReason::RestoreInsidePipeline,
+                    "choose a restore destination outside initialized repositories",
+                    Some(
+                        "Choose a destination outside any initialized pipeline with --to <path>."
+                            .into(),
+                    ),
+                )
+                .into());
             }
         }
         let destination = parent.join(name);
         Ok((parent, destination))
     }
+}
+
+fn validate_text_request(path: &str, max_bytes: u64, allow_secret: bool) -> Result<()> {
+    if max_bytes == 0 || max_bytes > HARD_TEXT_MAX_BYTES {
+        return Err(crate::AppError::usage(format!(
+            "--max-bytes must be between 1 and {HARD_TEXT_MAX_BYTES}"
+        ))
+        .into());
+    }
+    if !tree::valid_path(path) {
+        return Err(crate::AppError::error(
+            crate::ErrorReason::InvalidPath,
+            format!("invalid snapshot path {path:?}"),
+            None,
+        )
+        .into());
+    }
+    if !allow_secret && tree::is_likely_secret(path) {
+        return Err(crate::AppError::refused(
+            crate::ErrorReason::LikelySecret,
+            format!("refusing to display likely secret {path:?}"),
+            Some("Remove likely secrets from capture or inspect the file outside onedp.".into()),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn decode_utf8_text(path: &str, bytes: Vec<u8>) -> Result<String> {
+    if bytes.contains(&0) {
+        return Err(crate::AppError::error(
+            crate::ErrorReason::BinaryFile,
+            format!("path {path:?} appears to be binary"),
+            Some("Use onedp restore to export binary files.".into()),
+        )
+        .into());
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        crate::AppError::error(
+            crate::ErrorReason::BinaryFile,
+            format!("path {path:?} is not valid UTF-8 text"),
+            Some("Use onedp restore to export binary files.".into()),
+        )
+        .into()
+    })
 }
 
 fn check_directory(path: &Path) -> Result<()> {
@@ -1041,7 +1340,12 @@ fn check_directory(path: &Path) -> Result<()> {
         .filter_map(OsStr::to_str)
         .any(tree::reserved)
     {
-        return Err("pipeline commands cannot run inside .onedp or .git".into());
+        return Err(crate::AppError::error(
+            crate::ErrorReason::ReservedPath,
+            "pipeline commands cannot run inside .onedp or .git",
+            None,
+        )
+        .into());
     }
     Ok(())
 }
@@ -1118,7 +1422,12 @@ fn check_snapshot(db: &Connection, id: i64) -> Result<()> {
         [id],
         |row| row.get::<_, bool>(0),
     )? {
-        return Err(format!("unknown snapshot {id}").into());
+        return Err(crate::AppError::error(
+            crate::ErrorReason::SnapshotNotFound,
+            format!("unknown snapshot {id}"),
+            Some("Run onedp log to list available snapshot IDs.".into()),
+        )
+        .into());
     }
     Ok(())
 }
@@ -1195,10 +1504,14 @@ fn load_filter(root: &Path, allow_secrets: bool) -> Result<tree::Filter> {
 fn parse_config(text: &[u8]) -> Result<Config> {
     // Serde diagnostics can quote an unknown key or an invalid field value.
     serde_json::from_slice(text).map_err(|error| {
-        format!(
-            "invalid onedp.json at line {}, column {}",
-            error.line(),
-            error.column()
+        crate::AppError::error(
+            crate::ErrorReason::InvalidConfig,
+            format!(
+                "invalid onedp.json at line {}, column {}",
+                error.line(),
+                error.column()
+            ),
+            None,
         )
         .into()
     })
@@ -1214,7 +1527,22 @@ fn read_config(db: &Connection, id: i64, packs: Option<&Path>) -> Result<Config>
     let mut text = Vec::new();
     pack::Payload::open(db, packs, &digest, size)?.copy_verified(&digest, &mut text)?;
     let config: Config = parse_config(&text)?;
-    validate_command(&config.command, "onedp.json command")?;
+    if config.command.first().is_none_or(String::is_empty) {
+        return Err(crate::AppError::error(
+            crate::ErrorReason::MissingCommand,
+            "set onedp.json command to an executable followed by its arguments",
+            Some("Set command in onedp.json to an executable and its arguments.".into()),
+        )
+        .into());
+    }
+    if config.command.iter().any(|arg| arg.contains('\0')) {
+        return Err(crate::AppError::error(
+            crate::ErrorReason::InvalidConfig,
+            "onedp.json command contains an invalid argument",
+            Some("Remove NUL bytes from the command arguments in onedp.json.".into()),
+        )
+        .into());
+    }
     Ok(config)
 }
 
@@ -1353,12 +1681,20 @@ struct TreeBudget {
 impl TreeBudget {
     fn check(&self, path: &str, size: u64) -> Result<u64> {
         if size > MAX_FILE {
-            return Err(
-                format!("{path:?} ({size} bytes) exceeds 256 MiB per-file storage limit").into(),
-            );
+            return Err(crate::AppError::error(
+                crate::ErrorReason::SizeLimit,
+                format!("{path:?} ({size} bytes) exceeds 256 MiB per-file storage limit"),
+                None,
+            )
+            .into());
         }
         if size > MAX_TREE - self.bytes {
-            return Err(format!("{path:?} ({size} bytes) exceeds 1 GiB tree storage limit").into());
+            return Err(crate::AppError::error(
+                crate::ErrorReason::SizeLimit,
+                format!("{path:?} ({size} bytes) exceeds 1 GiB tree storage limit"),
+                None,
+            )
+            .into());
         }
         Ok(MAX_FILE.min(MAX_TREE - self.bytes))
     }

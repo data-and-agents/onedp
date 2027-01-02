@@ -87,7 +87,15 @@ observed sizes. It cannot verify payload reads, predict child outputs, check
 catalog format or capacity, or reserve free space. Each real capture scans
 again and enforces limits on actual bytes. A preview never authorizes a save.
 
+## Inspecting saved text
+
+Use `onedp show SNAPSHOT PATH` to print verified UTF-8 text from catalog formats 1 through 3, or `onedp diff [FROM] [TO] --text --path PATH` for a unified text diff. Both default to a 64 KiB cap (`--max-bytes`, up to 1 MiB), reject binary files, and refuse likely secrets unless `--allow-secret` is explicitly passed.
+
 ## Automation and recovery
+
+`status`, `preview`, and `diff` return every entry by default, matching earlier schema-1 output. Pass `--limit N` to cap a response. `--after PATH` starts after that logical path, and a truncated `--json` response includes `next_after`. `--all` is accepted and also returns every remaining entry. `status.clean` and `preview` counts always reflect the full tree. A limited preview still includes refused files, and keeps UTF-8 path order.
+
+JSON error envelopes on stderr include a stable `error.reason` string (such as `snapshot_not_found`, `not_initialized`, `file_not_found`, `destination_exists`, or `likely_secret`) and, when a safe next step exists, an optional `error.hint`.
 
 `--timeout` accepts 1 to 604800 seconds and puts the child in its own process group. If `onedp` receives SIGINT or SIGTERM while waiting, it stops that group, still saves the after snapshot, and exits with 128 plus the signal. Without `--timeout`, the child stays in the caller process group. Pass `onedp run --timeout SECONDS` to terminate a hung child process group, still capture the after snapshot, and exit with code `124` (`timed_out: true` in `--json` and lineage). Pass `onedp run -- CMD ARGS` to run a one-off stage command without editing `onedp.json`.
 
