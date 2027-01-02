@@ -56,6 +56,102 @@ fn lineage(root: &Path, args: &[&str]) -> Value {
 }
 
 #[test]
+fn required_segments_roll_back_and_retry() {
+    use serde_json::json;
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    let artifact = |name| {
+        json!({"schema_version":1, "datasets":[{"namespace":"n","name":name,
+        "coverage":"complete","source":{"kind":"other","locator":"generated"},
+        "partitions":[{"id":"p","token":name,"strength":"exact"}]}]})
+        .to_string()
+    };
+    let a = artifact("a");
+    let b = artifact("b");
+    let write = |first: &str, second: &str, records: usize, files: Value| {
+        fs::write(root.join("a.json"), first).unwrap();
+        fs::write(root.join("b.json"), second).unwrap();
+        let sources = json!({"schema_version":2, "files":files, "metadata":[
+            {"path":"a.json","records":1,"bytes":first.len()},
+            {"path":"b.json","records":records,"bytes":second.len()}]});
+        fs::write(
+            root.join("onedp-graph.json"),
+            json!({"dataset_sources":sources}).to_string(),
+        )
+        .unwrap();
+        run(&root, &["snapshot"]).trim().to_owned()
+    };
+    let snap = write(&a, &b, 1, json!([]));
+    graph(&root, &["index", &snap]);
+    let original = graph(&root, &["datasets", &snap]);
+    assert_eq!(original["items"].as_array().unwrap().len(), 2);
+    let db = rusqlite::Connection::open(root.join(".onedp/graph.sqlite3")).unwrap();
+    let table_counts = || {
+        [
+            "dataset_graph_v1_stamps",
+            "dataset_graph_v1_versions",
+            "dataset_partition_v1_parts",
+            "dataset_graph_v1_sources",
+            "dataset_graph_v1_snapshots",
+            "graph_pins",
+        ]
+        .map(|table| {
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        })
+    };
+    let baseline = table_counts();
+    let fresh = artifact("c");
+    for (body, records, files, reason) in [
+        (
+            fresh.as_str(),
+            1,
+            json!([]),
+            "b.json: duplicate dataset dataset:n:c",
+        ),
+        ("{", 1, json!([]), "b.json: invalid"),
+        (
+            r#"{"schema_version":1,"schema_version":1,"datasets":[]}"#,
+            1,
+            json!([]),
+            "b.json: invalid",
+        ),
+        (&b, 2, json!([]), "b.json: record count mismatch"),
+        (
+            &b,
+            1,
+            json!([{"namespace":"n","name":"b","path":"local.csv"}]),
+            "b.json: duplicate dataset dataset:n:b",
+        ),
+        (&b, 257, json!([]), "b.json: segment limit exceeded"),
+    ] {
+        let rejected = write(&fresh, body, records, files);
+        fail(&root, &["graph", "index", &rejected], reason);
+        assert_eq!(table_counts(), baseline);
+        assert_eq!(graph(&root, &["datasets", &snap]), original);
+    }
+
+    db.execute_batch(
+        "CREATE TRIGGER abort_last BEFORE INSERT ON dataset_graph_v1_stamps
+        WHEN new.id='dataset:n:b' BEGIN SELECT RAISE(ABORT,'injected failure'); END;",
+    )
+    .unwrap();
+    fail(
+        &root,
+        &["graph", "index", &snap, "--rebuild"],
+        "injected failure",
+    );
+    assert_eq!(graph(&root, &["datasets", &snap]), original);
+    assert_eq!(table_counts(), baseline);
+    db.execute_batch("DROP TRIGGER abort_last").unwrap();
+    graph(&root, &["index", &snap, "--rebuild"]);
+    assert_eq!(graph(&root, &["datasets", &snap]), original);
+    assert_eq!(table_counts(), baseline);
+}
+
+#[test]
 fn snapshot_diff_and_restore_across_processes() {
     let (scratch, root) = fixture();
     fail(&root, &["status"], "no pipeline found");

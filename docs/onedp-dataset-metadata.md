@@ -46,3 +46,34 @@ Run `onedp graph datasets 2 --id dataset:sales:orders --from 1` to compare pinne
 The graph transaction stores immutable evidence and an ordered list of references for each new version before publishing the snapshot pin. Full inventories cost O(P) metadata and a changed version needs O(P) references. Exact parts can be reused across snapshots in either index order. Partial inventories with exact entries can reuse those entries. Opaque entries have snapshot-scoped identities. Limits are 4,096 entries per inventory, 100 local inventories, and 64 KiB per graph config.
 
 Partition tokens describe versions. The partition comparison reports row comparison as unavailable and the incremental metric as null. This profile inspects zero rows and allocates zero row-sort spill. The separate metric comparisons operate on complete, compatible values supplied at dataset scope. A future row comparison would require verified, globally unique non-null keys across both complete observations.
+
+## Required metadata segments
+
+Use version 2 of the saved `dataset_sources` declaration for a snapshot that
+requires several metadata artifacts to be indexed together. Each segment is a
+v1 artifact. Declare its saved byte length and number of dataset records.
+
+```json
+{
+  "dataset_sources": {
+    "schema_version": 2,
+    "metadata": [
+      {"path": "inventory/east.json", "records": 250, "bytes": 43033},
+      {"path": "inventory/west.json", "records": 180, "bytes": 31560}
+    ]
+  }
+}
+```
+
+Provide 1–40 distinct saved paths with 1–256 records and at most 8 MiB each.
+The snapshot allows 32 MiB of metadata and 10,240 declared datasets including
+local files and partition inventories. Their existing individual limits apply.
+Indexing checks the declared and saved lengths before reading segment bodies.
+A missing or invalid segment, count mismatch, exceeded limit or repeated
+dataset identity fails the graph index transaction. Previously published pins
+remain readable. Correct the saved inputs in a new snapshot, or retry indexing
+the same snapshot after repairing access to its saved objects.
+
+Older clients require the v1 path list (up to 16 artifacts). After upgrading,
+run `onedp graph index SNAPSHOT --rebuild` for a v2 config previously indexed
+by an older binary.
