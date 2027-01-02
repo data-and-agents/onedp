@@ -995,7 +995,7 @@ impl Pipeline {
                 crate::ErrorReason::FileTooLarge,
                 format!("path {path:?} ({} bytes) exceeds text limit of {max_bytes} bytes", fmeta.len()),
                 Some(if fmeta.len() > HARD_TEXT_MAX_BYTES {
-                    "Restore the file to a fresh path outside the pipeline.".into()
+                    "Inspect the working file directly.".into()
                 } else {
                     format!(
                         "Pass --max-bytes {} (up to {HARD_TEXT_MAX_BYTES}) or inspect the file directly.",
