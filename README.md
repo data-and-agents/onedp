@@ -12,7 +12,7 @@ Build data pipelines with agents. Version every meaningful change. Give future a
 ## Install the CLI
 
 Run the following in a terminal after the
-[v0.3.0 GitHub release](https://github.com/data-and-agents/onedp/releases/tag/v0.3.0)
+[v0.4.0 GitHub release](https://github.com/data-and-agents/onedp/releases/tag/v0.4.0)
 is available. It downloads the archive and `SHA256SUMS` over HTTPS and
 checks the entry for your archive before extraction or installation.
 
@@ -27,13 +27,13 @@ checks the entry for your archive before extraction or installation.
       target=x86_64-unknown-linux-musl
       ;;
     *)
-      printf '%s\n' 'No v0.3.0 binary archive for this system. See Install from source.' >&2
+      printf '%s\n' 'No v0.4.0 binary archive for this system. See Install from source.' >&2
       exit 1
       ;;
   esac
 
-  release=https://github.com/data-and-agents/onedp/releases/download/v0.3.0
-  archive="onedp-v0.3.0-${target}.tar.gz"
+  release=https://github.com/data-and-agents/onedp/releases/download/v0.4.0
+  archive="onedp-v0.4.0-${target}.tar.gz"
   download_dir=$(mktemp -d "${TMPDIR:-/tmp}/onedp.XXXXXX")
   trap 'rm -rf -- "$download_dir"' 0
   cd "$download_dir"
@@ -71,13 +71,13 @@ Gatekeeper can block a browser-downloaded copy that carries quarantine
 metadata. Use the terminal download above. If macOS still blocks execution,
 [build from source](#install-from-source).
 
-If v0.3.0 is available on crates.io, you can also use
-`cargo install onedp --version 0.3.0 --locked` with the build prerequisites
+If v0.4.0 is available on crates.io, you can also use
+`cargo install onedp --version '=0.4.0' --locked` with the build prerequisites
 below.
 
 ### Install from source
 
-Use stable Rust and a C compiler for bundled SQLite. On macOS, install the
+Use stable Rust (minimum 1.89) and a C compiler for bundled SQLite. On macOS, install the
 Xcode Command Line Tools. On Debian or Ubuntu, install `build-essential`.
 Run this command from the source checkout.
 
@@ -93,12 +93,12 @@ CLI runs locally and supports offline workflows.
 
 ## Set up the agent skill
 
-Download `onedp-skill-v0.3.0.tar.gz` from the same GitHub release. Compare the
+Download `onedp-skill-v0.4.0.tar.gz` from the same GitHub release. Compare the
 digest against `SHA256SUMS` before extracting it. Review any existing skill
 at the destination before replacing it.
 
 ```sh
-tar -xzf onedp-skill-v0.3.0.tar.gz
+tar -xzf onedp-skill-v0.4.0.tar.gz
 skill_dir="$HOME/.agents/skills/onedp"
 mkdir -p "$skill_dir"
 cp onedp/SKILL.md "$skill_dir/SKILL.md"
@@ -112,6 +112,20 @@ You can also ask in plain language.
 > Help me run the onedp GrassClover biomass example. Tell me what it needs before we start. Show what changed, check that every row was kept, and show me how to recover the original data.
 
 After the first download, the example can run offline with verified cached inputs.
+
+## Preview a capture
+
+In an initialized pipeline, run `onedp preview` before saving or running a
+command. Use `onedp preview --json` for automation. It lists file sizes,
+selection reasons, pruned directories and likely-secret refusals without
+saving data, updating indexes or executing the command. Check for missing
+inputs and unwanted files. Keep the tree quiet. Each save checks it again.
+
+**Upgrading from 0.3.0** — `onedp.json` includes and `.onedpignore` negations
+can bring back Git-ignored files. They no longer authorize likely secrets.
+Move those files outside capture. Only an explicit `--allow-secret` on
+`snapshot` or `run` authorizes them for that invocation. See
+[capture rules and limits](docs/onedp-local.md#preview-and-capture-rules).
 
 ## Read the evidence and recover data
 
@@ -156,8 +170,9 @@ declared. Check coverage and exit codes before drawing conclusions.
 ## Local storage and limits
 
 Keep secrets, logs, virtual environments, and unrelated data outside the
-pipeline directory. Capture includes regular files matched by Git ignore
-rules. It skips symlinks, Git metadata, onedp state, and nested pipelines.
+pipeline directory. Capture respects configured filters, `.onedpignore`,
+`.gitignore` and repository excludes, in that order. It skips symlinks,
+Git metadata, onedp state and nested pipelines.
 Use trusted code and keep credentials out of command arguments and saved files.
 
 New pipelines keep a local SQLite catalog and immutable content packs.
@@ -179,11 +194,14 @@ and [source provenance](PROVENANCE.md).
 
 ## Machine-readable output and exit codes
 
-Pass `--json` before or after a subcommand (`init`, `snapshot`, `status`, `log`,
+Pass `--json` before or after a subcommand (`init`, `preview`, `snapshot`, `status`, `log`,
 `diff`, `restore`, `run`) to emit a single JSON object with `"schema_version": 1`
 on stdout. In `--json` mode, `onedp run` redirects the pipeline command's stdout
 to stderr so stdout remains valid JSON, and errors are written as JSON to stderr.
-`onedp` exits quietly with code `0` when stdout closes early (broken pipe).
+Require a complete result. A child can exit with the same code as a tool
+error, and a closed stdout pipe exits quietly with code `0`. Check saved IDs,
+`graph_warnings` and [run failure details](docs/onedp-local.md#automation-and-recovery)
+before deciding what to do next.
 
 | Exit code | Meaning |
 | --- | --- |

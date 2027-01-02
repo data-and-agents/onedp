@@ -48,6 +48,7 @@ impl ErrorKind {
 pub(crate) struct AppError {
     pub kind: ErrorKind,
     pub message: String,
+    pub run: Option<pipeline::RunFailure>,
 }
 
 #[allow(dead_code)]
@@ -56,6 +57,7 @@ impl AppError {
         Self {
             kind: ErrorKind::Usage,
             message: message.into(),
+            run: None,
         }
     }
 
@@ -63,6 +65,7 @@ impl AppError {
         Self {
             kind: ErrorKind::Refused,
             message: message.into(),
+            run: None,
         }
     }
 }
@@ -95,6 +98,12 @@ enum Command {
         /// Disable automatic graph maintenance for this pipeline.
         #[arg(long)]
         no_graph: bool,
+    },
+    /// Explain capture choices and check file sizes without saving or running anything.
+    Preview {
+        /// Simulate allowing likely secrets for this preview only.
+        #[arg(long)]
+        allow_secret: bool,
     },
     /// Save the current pipeline files and update the graph if enabled.
     Snapshot {
@@ -201,6 +210,39 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
+    if let Command::Preview { allow_secret } = command {
+        let preview = Pipeline::preview(&cwd, allow_secret)?;
+        if json {
+            write_json(&mut out, &preview)?;
+        } else {
+            for entry in &preview.entries {
+                let action = match entry.action {
+                    tree::Action::Include => "include",
+                    tree::Action::Exclude => "exclude",
+                    tree::Action::Prune => "prune",
+                    tree::Action::Refuse => "refuse",
+                };
+                write!(out, "{action}\t{:?}\t{}", entry.path, entry.reason)?;
+                if let Some(size) = entry.size {
+                    write!(out, "\t{size} bytes")?;
+                }
+                if entry.likely_secret {
+                    write!(out, "\tlikely secret")?;
+                }
+                writeln!(out)?;
+            }
+            writeln!(
+                out,
+                "{} files, {} bytes, {} refused",
+                preview.files, preview.bytes, preview.refused
+            )?;
+        }
+        if preview.refused != 0 {
+            return Err(AppError::refused("capture would refuse likely secrets; review the preview and remove them from capture").into());
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
     if let Command::Graph(command) = command {
         if json && matches!(&command,graph::Command::Trace(selection) if selection.human) {
             return Err(AppError::usage("--human cannot be used with --json").into());
@@ -212,14 +254,17 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
     }
     let mut pipeline = Pipeline::discover(&cwd)?;
     match command {
-        Command::Init { .. } | Command::Graph(_) => unreachable!(),
+        Command::Init { .. } | Command::Graph(_) | Command::Preview { .. } => unreachable!(),
         Command::Snapshot {
             message,
             allow_secret,
         } => {
-            let id = pipeline.snapshot(&message, allow_secret)?;
+            let (id, warnings) = pipeline.snapshot(&message, allow_secret)?;
             if json {
-                write_json(&mut out, serde_json::json!({ "snapshot": id }))?;
+                write_json(
+                    &mut out,
+                    serde_json::json!({ "snapshot": id, "graph_warnings": warnings }),
+                )?;
             } else {
                 writeln!(out, "{id}")?;
             }
@@ -335,6 +380,7 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
                         "after": outcome.after,
                         "exit_code": outcome.exit_code,
                         "ok": outcome.exit_code == 0,
+                        "graph_warnings": outcome.graph_warnings,
                     }),
                 )?;
             } else if outcome.exit_code == 0 {
@@ -414,19 +460,23 @@ fn is_broken_pipe(error: &(dyn std::error::Error + 'static)) -> bool {
     error.source().is_some_and(is_broken_pipe)
 }
 
-fn print_json_error(code: u8, kind: &str, message: &str) {
-    let _ = writeln!(
-        io::stderr(),
-        "{}",
-        serde_json::json!({
-            "schema_version": JSON_SCHEMA_VERSION,
-            "error": {
-                "code": code,
-                "kind": kind,
-                "message": message,
-            }
-        })
-    );
+fn print_json_error(kind: ErrorKind, message: &str, run: Option<&pipeline::RunFailure>) {
+    let mut report = serde_json::json!({
+        "schema_version": JSON_SCHEMA_VERSION,
+        "error": {
+            "code": kind.exit_code(),
+            "kind": kind.as_str(),
+            "message": message,
+        }
+    });
+    if let Some(run) = run {
+        report["error"]["run"] = serde_json::json!(run);
+        if matches!(run.phase, "after" | "wait") {
+            // Child diagnostics may end without a newline.
+            let _ = writeln!(io::stderr());
+        }
+    }
+    let _ = writeln!(io::stderr(), "{report}");
 }
 
 fn main() -> ExitCode {
@@ -443,11 +493,7 @@ fn main() -> ExitCode {
                     clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
                 )
             {
-                print_json_error(
-                    ErrorKind::Usage.exit_code(),
-                    ErrorKind::Usage.as_str(),
-                    error.to_string().trim_end(),
-                );
+                print_json_error(ErrorKind::Usage, error.to_string().trim_end(), None);
                 return ExitCode::from(ErrorKind::Usage.exit_code());
             }
             error.exit();
@@ -460,29 +506,14 @@ fn main() -> ExitCode {
             if is_broken_pipe(error.as_ref()) {
                 return ExitCode::SUCCESS;
             }
-            let (code, kind, message) = match error.downcast_ref::<AppError>() {
-                Some(app) => (
-                    app.kind.exit_code(),
-                    app.kind.as_str(),
-                    app.message.as_str(),
-                ),
-                None => (
-                    ErrorKind::Generic.exit_code(),
-                    ErrorKind::Generic.as_str(),
-                    "",
-                ),
-            };
-            let msg = if message.is_empty() {
-                error.to_string()
-            } else {
-                message.to_owned()
-            };
+            let app = error.downcast_ref::<AppError>();
+            let kind = app.map_or(ErrorKind::Generic, |e| e.kind);
             if json {
-                print_json_error(code, kind, &msg);
+                print_json_error(kind, &error.to_string(), app.and_then(|e| e.run.as_ref()));
             } else {
-                let _ = writeln!(io::stderr(), "onedp: {msg}");
+                let _ = writeln!(io::stderr(), "onedp: {error}");
             }
-            ExitCode::from(code)
+            ExitCode::from(kind.exit_code())
         }
     }
 }

@@ -177,10 +177,48 @@ impl Declaration {
     }
 }
 
+#[derive(Serialize)]
+pub(crate) struct Preview {
+    pub entries: Vec<tree::Entry>,
+    pub files: usize,
+    pub bytes: u64,
+    pub refused: usize,
+    pub allow_secret: bool,
+}
+
 pub(crate) struct RunOutcome {
     pub before: i64,
     pub after: i64,
     pub exit_code: i32,
+    pub graph_warnings: Vec<i64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct RunFailure {
+    pub phase: &'static str,
+    pub before: Option<i64>,
+    pub exit_code: Option<i32>,
+    pub graph_warnings: Vec<i64>,
+}
+
+impl RunFailure {
+    fn error(&self, cause: Box<dyn std::error::Error>) -> crate::AppError {
+        let kind = cause
+            .downcast_ref::<crate::AppError>()
+            .map_or(crate::ErrorKind::Generic, |e| e.kind);
+        let message = match (self.before, self.exit_code) {
+            (Some(id), Some(code)) => format!(
+                "before snapshot {id} saved, child exited {code}, after capture failed: {cause}. Inspect live outputs before retrying"
+            ),
+            (Some(id), None) => format!("child {} failed after snapshot {id}: {cause}", self.phase),
+            _ => format!("before capture failed: {cause}"),
+        };
+        crate::AppError {
+            kind,
+            message,
+            run: Some(self.clone()),
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -258,7 +296,7 @@ impl Pipeline {
         Ok(())
     }
 
-    fn open(root: &Path, create: bool, read_only: bool) -> Result<Self> {
+    fn catalog_path(root: &Path, create: bool) -> Result<PathBuf> {
         let state = root.join(tree::STATE);
         let metadata = state.symlink_metadata()?;
         if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
@@ -280,6 +318,12 @@ impl Pipeline {
             }
             Err(error) => return Err(error.into()),
         }
+        Ok(path)
+    }
+
+    fn open(root: &Path, create: bool, read_only: bool) -> Result<Self> {
+        let state = root.join(tree::STATE);
+        let path = Self::catalog_path(root, create)?;
         let mut flags = if read_only {
             OpenFlags::SQLITE_OPEN_READ_ONLY
         } else {
@@ -324,18 +368,18 @@ impl Pipeline {
     }
 
     pub(crate) fn discover(cwd: &Path) -> Result<Self> {
-        Self::discover_with_access(cwd, false)
+        Self::open(Self::root(cwd)?, false, false)
     }
 
     pub(crate) fn discover_read_only(cwd: &Path) -> Result<Self> {
-        Self::discover_with_access(cwd, true)
+        Self::open(Self::root(cwd)?, false, true)
     }
 
-    fn discover_with_access(cwd: &Path, read_only: bool) -> Result<Self> {
+    fn root(cwd: &Path) -> Result<&Path> {
         check_directory(cwd)?;
         for ancestor in cwd.ancestors() {
             if tree::marked(ancestor)? {
-                return Self::open(ancestor, false, read_only);
+                return Ok(ancestor);
             }
             if tree::legacy(ancestor)? {
                 return Err(format!(
@@ -346,6 +390,39 @@ impl Pipeline {
             }
         }
         Err("no pipeline found. Run onedp init in the pipeline directory".into())
+    }
+
+    pub(crate) fn preview(cwd: &Path, allow_secret: bool) -> Result<Preview> {
+        let root = Self::root(cwd)?;
+        // Even a read-only SQLite connection can create WAL sidecars.
+        Self::catalog_path(root, false)?;
+        let filter = load_filter(root, allow_secret)?;
+        let mut budget = TreeBudget::default();
+        let mut entries = Vec::new();
+        let mut files = 0;
+        let mut refused = 0;
+        tree::scan(root, &filter, |entry, _| {
+            match entry.action {
+                tree::Action::Include => {
+                    let size = entry.size.expect("included regular file");
+                    budget.check(&entry.path, size)?;
+                    budget.bytes += size;
+                    files += 1;
+                }
+                tree::Action::Refuse => refused += 1,
+                _ => {}
+            }
+            entries.push(entry);
+            Ok(())
+        })?;
+        entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        Ok(Preview {
+            entries,
+            files,
+            bytes: budget.bytes,
+            refused,
+            allow_secret,
+        })
     }
 
     pub(crate) fn graph_path(&self) -> PathBuf {
@@ -475,7 +552,7 @@ impl Pipeline {
             .unwrap_or(false))
     }
 
-    fn maintain_graph(&self, snapshot: i64) {
+    fn maintain_graph(&self, snapshot: i64) -> Option<i64> {
         let result = self.graph_maintenance_enabled().and_then(|enabled| {
             if enabled {
                 graph::index(self, snapshot, false).map(Some)
@@ -489,16 +566,23 @@ impl Pipeline {
                 report.extracted, report.reused,
             ),
             Ok(None) => {}
-            Err(error) => eprintln!(
-                "onedp: snapshot {snapshot} saved, graph maintenance failed: {error}. After resolving the error, run onedp graph index {snapshot}."
-            ),
+            Err(error) => {
+                eprintln!(
+                    "onedp: snapshot {snapshot} saved, graph maintenance failed: {error}. After resolving the error, run onedp graph index {snapshot}."
+                );
+                return Some(snapshot);
+            }
         }
+        None
     }
 
-    pub(crate) fn snapshot(&mut self, message: &str, allow_secret: bool) -> Result<i64> {
+    pub(crate) fn snapshot(
+        &mut self,
+        message: &str,
+        allow_secret: bool,
+    ) -> Result<(i64, Vec<i64>)> {
         let (id, ()) = self.capture(message, None, allow_secret, |_, _, _| Ok(()))?;
-        self.maintain_graph(id);
-        Ok(id)
+        Ok((id, self.maintain_graph(id).into_iter().collect()))
     }
 
     fn capture<T>(
@@ -544,7 +628,7 @@ impl Pipeline {
             tx.execute_batch(manifest::STAGING)?;
             tx.execute_batch("PRAGMA temp.cache_size=-128")?;
         }
-        let filter = load_filter(&self.root, true, allow_secret)?;
+        let filter = load_filter(&self.root, allow_secret)?;
         tree::visit(&self.root, &filter, |path, mut file, executable| {
             stage.set_len(0)?;
             stage.rewind()?;
@@ -591,19 +675,30 @@ impl Pipeline {
         allow_secret: bool,
         declaration: Declaration,
     ) -> Result<RunOutcome> {
-        let declared = declaration.checked()?;
-        let (before, config) = self.capture("Before ETL", None, allow_secret, read_config)?;
-        self.maintain_graph(before);
+        let mut progress = RunFailure {
+            phase: "before",
+            before: None,
+            exit_code: None,
+            graph_warnings: Vec::new(),
+        };
+        let declared = declaration.checked().map_err(|e| progress.error(e))?;
+        let (before, config) = self
+            .capture("Before ETL", None, allow_secret, read_config)
+            .map_err(|e| progress.error(e))?;
+        progress.before = Some(before);
+        progress.graph_warnings.extend(self.maintain_graph(before));
+        progress.phase = "launch";
         let mut args = config.command.iter();
         let program = args.next().expect("validated command");
         let mut cmd = Command::new(program);
         cmd.args(args).current_dir(&self.root);
         if child_stdout_to_stderr {
-            cmd.stdout(Stdio::from(rustix::io::dup(io::stderr())?));
+            let stderr = rustix::io::dup(io::stderr()).map_err(|e| progress.error(e.into()))?;
+            cmd.stdout(Stdio::from(stderr));
         }
-        let status = cmd.status().map_err(|error| {
-            format!("could not run {program:?} after snapshot {before}: {error}")
-        })?;
+        let mut child = cmd.spawn().map_err(|e| progress.error(e.into()))?;
+        progress.phase = "wait";
+        let status = child.wait().map_err(|e| progress.error(e.into()))?;
         let exit_code = status
             .code()
             .or_else(|| status.signal().map(|sig| 128 + sig))
@@ -619,10 +714,14 @@ impl Pipeline {
         } else {
             format!("After ETL (failed, exit {exit_code})")
         };
-        let (after, ()) =
-            self.capture(&message, Some(&evidence), allow_secret, |_, _, _| Ok(()))?;
-        self.maintain_graph(after);
+        progress.phase = "after";
+        progress.exit_code = Some(exit_code);
+        let (after, ()) = self
+            .capture(&message, Some(&evidence), allow_secret, |_, _, _| Ok(()))
+            .map_err(|e| progress.error(e))?;
+        progress.graph_warnings.extend(self.maintain_graph(after));
         Ok(RunOutcome {
+            graph_warnings: progress.graph_warnings,
             before,
             after,
             exit_code,
@@ -1005,7 +1104,8 @@ fn working_files(root: &Path) -> Result<Connection> {
     let tx = db.transaction()?;
     tx.execute_batch("CREATE TABLE working(path TEXT PRIMARY KEY, digest TEXT, size INTEGER, executable INTEGER) WITHOUT ROWID")?;
     let mut budget = TreeBudget::default();
-    let filter = load_filter(root, false, false)?;
+    // Live comparisons hash selected paths without saving their contents.
+    let filter = load_filter(root, true)?;
     tree::visit(root, &filter, |path, mut file, executable| {
         let v = budget.observe(path, &mut file, &mut io::sink(), executable)?;
         tx.prepare_cached("INSERT INTO working VALUES (?1,?2,?3,?4)")?
@@ -1021,14 +1121,13 @@ fn working_files(root: &Path) -> Result<Connection> {
     Ok(db)
 }
 
-fn load_filter(root: &Path, check_secrets: bool, allow_secrets: bool) -> Result<tree::Filter> {
+fn load_filter(root: &Path, allow_secrets: bool) -> Result<tree::Filter> {
     let mut filter = tree::Filter {
-        check_secrets,
         allow_secrets,
         ..Default::default()
     };
     let path = root.join(tree::CONFIG);
-    let mut file = match OpenOptions::new()
+    let file = match OpenOptions::new()
         .read(true)
         .custom_flags(
             rustix::fs::OFlags::NOFOLLOW.bits() as i32 | rustix::fs::OFlags::NONBLOCK.bits() as i32,
@@ -1047,12 +1146,26 @@ fn load_filter(root: &Path, check_secrets: bool, allow_secrets: bool) -> Result<
         return Err("onedp.json exceeds 64 KiB".into());
     }
     let mut text = Vec::new();
-    file.read_to_end(&mut text)?;
-    let config: Config =
-        serde_json::from_slice(&text).map_err(|error| format!("onedp.json: {error}"))?;
+    file.take(MAX_CONFIG + 1).read_to_end(&mut text)?;
+    if text.len() as u64 > MAX_CONFIG {
+        return Err("onedp.json exceeds 64 KiB".into());
+    }
+    let config: Config = parse_config(&text)?;
     filter.exclude = config.exclude;
     filter.include = config.include;
     Ok(filter)
+}
+
+fn parse_config(text: &[u8]) -> Result<Config> {
+    // Serde diagnostics can quote an unknown key or an invalid field value.
+    serde_json::from_slice(text).map_err(|error| {
+        format!(
+            "invalid onedp.json at line {}, column {}",
+            error.line(),
+            error.column()
+        )
+        .into()
+    })
 }
 
 fn read_config(db: &Connection, id: i64, packs: Option<&Path>) -> Result<Config> {
@@ -1064,8 +1177,7 @@ fn read_config(db: &Connection, id: i64, packs: Option<&Path>) -> Result<Config>
     }
     let mut text = Vec::new();
     pack::Payload::open(db, packs, &digest, size)?.copy_verified(&digest, &mut text)?;
-    let config: Config =
-        serde_json::from_slice(&text).map_err(|error| format!("onedp.json: {error}"))?;
+    let config: Config = parse_config(&text)?;
     if config.command.first().is_none_or(String::is_empty)
         || config.command.iter().any(|arg| arg.contains('\0'))
     {
@@ -1111,6 +1223,18 @@ struct TreeBudget {
 }
 
 impl TreeBudget {
+    fn check(&self, path: &str, size: u64) -> Result<u64> {
+        if size > MAX_FILE {
+            return Err(
+                format!("{path:?} ({size} bytes) exceeds 256 MiB per-file storage limit").into(),
+            );
+        }
+        if size > MAX_TREE - self.bytes {
+            return Err(format!("{path:?} ({size} bytes) exceeds 1 GiB tree storage limit").into());
+        }
+        Ok(MAX_FILE.min(MAX_TREE - self.bytes))
+    }
+
     fn observe(
         &mut self,
         path: &str,
@@ -1118,12 +1242,7 @@ impl TreeBudget {
         output: &mut impl Write,
         executable: bool,
     ) -> Result<Version> {
-        let limit = MAX_FILE.min(MAX_TREE - self.bytes);
-        if file.metadata()?.len() > limit {
-            return Err(
-                format!("{path:?} exceeds remaining tree or per-file storage limit").into(),
-            );
-        }
+        let limit = self.check(path, file.metadata()?.len())?;
         let (digest, size) = digest_copy(file, output, limit)
             .map_err(|error| format!("could not capture {path:?}: {error}"))?;
         self.bytes += size;
@@ -1172,7 +1291,7 @@ mod tests {
         let root = scratch.path().canonicalize()?;
         Pipeline::init(&root, Some(false))?;
         let mut pipeline = Pipeline::discover(&root)?;
-        let first = pipeline.snapshot("before", false)?;
+        let (first, _) = pipeline.snapshot("before", false)?;
         let original = pipeline.snapshot_files(first)?;
         for i in 0..160 {
             let name = format!("{i:03}-{}", "x".repeat(100));
@@ -1192,7 +1311,7 @@ mod tests {
         pipeline
             .db
             .pragma_update(Some("temp"), "max_page_count", 1024)?;
-        let next = pipeline.snapshot("retry", false)?;
+        let (next, _) = pipeline.snapshot("retry", false)?;
         assert_eq!(next, first + 1);
         assert_eq!(pipeline.snapshot_files(next)?.len(), original.len() + 160);
         Ok(())

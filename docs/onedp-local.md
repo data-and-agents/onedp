@@ -1,7 +1,7 @@
 # Local pipeline usage and architecture
 
 Run `onedp init` in each pipeline directory. Edit and track `onedp.json`
-alongside the pipeline's code, locks, and data. Run `onedp snapshot -m "Initial inputs"`
+alongside the pipeline's code, locks, and data. Review `onedp preview`, then run `onedp snapshot -m "Initial inputs"`
 to save that tree. Run `onedp status` or `onedp diff` to see pending file changes,
 `onedp log` to find an earlier snapshot, and `onedp lineage` to see recorded
 inputs and execution evidence. Run `onedp restore 1 --to ../recovered` to recover
@@ -20,12 +20,96 @@ reads the selected file from history, verifies its length and SHA-256 digest,
 and publishes it with the recorded owner executable bit.
 
 `onedp run` explicitly runs the argument vector from `onedp.json` in the
-pipeline root. It captures the tree before and after a successful process.
-It records those snapshots, the command, and success as lineage. The program
+pipeline root. It captures the tree before launch and attempts another capture
+when the child exits, including on failure. The after snapshot records the
+command, before ID and child exit code as lineage. The program
 uses the working directory and the invoking user's permissions. The record
 describes the trees observed before and after execution. Exact file reads,
 writes, dependencies outside the tree, and reproducibility are outside this
 evidence.
+
+## Preview and capture rules
+
+Run `onedp preview` in an initialized pipeline. It uses the same root and
+walker as a save. It reads configuration and ignore rules and opens selected
+files to check their type and size. It never hashes or stages payloads, opens
+the catalog, repairs packs, updates the graph or runs the command. Keep the
+output private because paths and sizes can be sensitive.
+
+The walker skips `.git` and `.onedp` (case insensitive), symlinks and other
+non-regular files. For each remaining path it applies Git-style patterns
+in the following order. The first deciding source wins.
+
+1. A positive `onedp.json` `include` match selects the path, even if excluded below.
+2. `onedp.json` `exclude` patterns are relative to the pipeline root.
+3. `.onedpignore` files apply from the nearest directory outward.
+4. `.gitignore` files apply in the same order.
+5. The root repository's `.git/info/exclude` applies, including linked worktree excludes.
+
+Within a source the last match wins. A leading `!` cancels an include
+match in the include list or reselects a path in an exclusion list.
+Unmatched regular files are selected. Ignored directories and nested
+pipelines are pruned. Including a child cannot reopen a pruned parent.
+For example, to recover `cache/input.bin` from a Git-ignored `cache/`, allow
+traversal of the directory, then exclude unwanted siblings explicitly.
+Ignore files and configuration are themselves ordinary capture candidates.
+
+Selection and secret authorization are independent in 0.4.0. Unlike 0.3.0,
+neither a config include nor an ignore negation authorizes a likely secret.
+Check the preview after upgrading. Prefer moving secrets outside the tree.
+`preview --allow-secret` simulates permission only. An explicit
+`snapshot --allow-secret` or `run --allow-secret` authorizes **all** selected
+likely secrets for that invocation, including both run captures. Ignored
+paths stay ignored. Live status and diff still compare selected files
+without saving them. The filename heuristic can miss credentials.
+
+### Reading the preview
+
+`onedp --json preview` and `onedp preview --json` return schema 1.
+`entries` are sorted by UTF-8 path bytes. Each contains the relative `path`,
+`action` (`include`, `exclude`, `prune` or `refuse`), `size` in bytes
+(null for directories and special files), `reason` and `likely_secret`.
+The reason identifies the winning source (`config_include`, `config_exclude`,
+`onedpignore`, `gitignore`, `git_info_exclude`, with `_negation` for
+reselection), `default`, or a structural exclusion (`reserved`, `symlink`,
+`non_regular`, `nested_pipeline`). Only selected files receive the secret
+check. A true flag explains a refusal or warns about an authorized file.
+
+`files` and `bytes` count only included files. `allow_secret` records the
+simulation flag. A nonzero `refused` count means the entire save would be
+blocked. Preview still prints its report on stdout and exits 3 with a
+policy error on stderr. Traversal, invalid rules and size or depth failures
+stop the scan with code 1 and no partial report. Config is limited to 64 KiB
+and individual ignore files to 1 MiB.
+
+Preview holds path metadata in memory and checks file and tree limits from
+observed sizes. It cannot verify payload reads, predict child outputs, check
+catalog format or capacity, or reserve free space. Each real capture scans
+again and enforces limits on actual bytes. A preview never authorizes a save.
+
+## Automation and recovery
+
+For schema 1 commands accept additional fields. Parse one complete JSON
+value from stdout. `snapshot` and `run` add `graph_warnings`, an array of saved
+IDs whose automatic indexing failed. Fix the graph issue and run
+`onedp graph index ID` for each. Existing histories retain formats 1–3.
+
+A completed `run --json` reports `before`, `after`, `exit_code` and `ok` even
+if the child failed. The CLI returns the child status (128 plus signal on
+Unix). A child exit of 3 with both IDs differs from a policy error.
+The child can write arbitrary bytes to stderr, including redirected stdout.
+On tool failure, onedp writes a single-line JSON error to stderr, starting
+a fresh line after child output. Keep diagnostics separate from stdout.
+Never trust child text as a result or infer success from exit status alone.
+
+Once run processing starts, `error.run` on a tool failure reports `phase`
+(`before`, `launch`, `wait` or `after`), `before` (null until saved),
+`exit_code` (null until observed) and `graph_warnings`. Earlier argument and
+pipeline errors can lack this field. A wait failure leaves the child outcome
+unknown. After a failed after-capture, the child already ran and no after ID
+is confirmed. Never automatically repeat a command on a missing result.
+Inspect `log`, `status` and live outputs, preserve the working files, and
+restore the before ID into a fresh external directory for comparison.
 
 ## Storage and limits
 
@@ -33,8 +117,8 @@ Each pipeline owns its own `.onedp/history.sqlite3` and starts its snapshot
 numbering at 1. The nearest ancestor containing `.onedp` owns a command.
 A nested pipeline owns its whole subtree. Snapshots include regular files,
 including configs and dependency locks, and skip symlinks, `.git`, internal
-state, and nested pipelines. Snapshots do not otherwise interpret Git ignore
-rules. Use a dedicated directory for files you want to version.
+state, and nested pipelines. Capture rules can exclude other files.
+Use a dedicated directory for files you want to version.
 
 A snapshot has a parent ID and ordered file entries with content digests and
 executable bits. A run snapshot also references its before snapshot and command.
