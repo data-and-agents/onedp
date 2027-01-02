@@ -68,10 +68,11 @@ pub(super) fn put(
     exact: bool,
     observation: Value,
 ) -> Result<()> {
-    let scope = (!exact).then_some(snapshot);
-    let version = coco::digest(&serde_json::to_vec(&(id, scope, &content))?);
+    let version = version_id(id, snapshot, exact, &content)?;
     db.execute(
-        "INSERT OR IGNORE INTO dataset_graph_v1_versions VALUES (?1,?2)",
+        "INSERT INTO dataset_graph_v1_versions VALUES (?1,?2)
+         ON CONFLICT(version) DO UPDATE SET content=excluded.content
+         WHERE content<>excluded.content",
         params![version, content.to_string()],
     )?;
     db.execute(
@@ -122,11 +123,20 @@ fn indexed(db: &Connection, snapshot: i64) -> Result<()> {
 
 type Entry = (String, String, String, String);
 
-fn value((id, version, content, observation): Entry) -> Result<Value> {
+fn version_id(id: &str, snapshot: i64, exact: bool, content: &Value) -> Result<String> {
+    let scope = (!exact).then_some(snapshot);
+    Ok(coco::digest(&serde_json::to_vec(&(id, scope, content))?))
+}
+
+fn value(snapshot: i64, (id, version, content, observation): Entry) -> Result<Value> {
+    let content: Value = serde_json::from_str(&content)?;
+    let observation: Value = serde_json::from_str(&observation)?;
+    let exact = observation["version_exact"] == true;
+    if version_id(&id, snapshot, exact, &content)? != version {
+        return Err(format!("dataset version content does not match its ID; run onedp graph index {snapshot} --rebuild").into());
+    }
     Ok(json!({
-        "id": id, "version": version,
-        "content": serde_json::from_str::<Value>(&content)?,
-        "observation": serde_json::from_str::<Value>(&observation)?,
+        "id": id, "version": version, "content": content, "observation": observation,
     }))
 }
 
@@ -142,7 +152,7 @@ fn get(db: &Connection, snapshot: i64, id: &str) -> Result<Option<Value>> {
         entry,
     )
     .optional()?
-    .map(value)
+    .map(|item| value(snapshot, item))
     .transpose()
 }
 

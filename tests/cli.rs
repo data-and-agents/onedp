@@ -3095,3 +3095,41 @@ fn qa_dataset_cold_context_names_exact_snapshot_to_index() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("onedp graph index 1"));
 }
+
+#[test]
+fn qa_dataset_rebuild_repairs_corrupt_version_content() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--graph"]);
+    fs::write(
+        root.join("onedp-graph.json"),
+        r#"{"dataset_sources":{"schema_version":1,"metadata":["meta.json"]}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("meta.json"),
+        include_str!("fixtures/dataset-metadata/complete.json"),
+    )
+    .unwrap();
+    run(&root, &["snapshot"]);
+    let args = ["datasets", "1", "--id", "dataset:demo:orders"];
+    let original = graph(&root, &args);
+    let mut damaged = original["current"]["content"].clone();
+    damaged["partitions"][0]["token"] = serde_json::json!("tampered");
+    let db = rusqlite::Connection::open(root.join(".onedp/graph.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE dataset_graph_v1_versions SET content=?1 WHERE version=?2",
+        rusqlite::params![
+            damaged.to_string(),
+            original["current"]["version"].as_str().unwrap()
+        ],
+    )
+    .unwrap();
+    drop(db);
+    let output = invoke(
+        &root,
+        &["graph", "datasets", "1", "--id", "dataset:demo:orders"],
+    );
+    assert!(!output.status.success());
+    graph(&root, &["index", "1", "--rebuild"]);
+    assert_eq!(graph(&root, &args), original);
+}
