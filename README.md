@@ -33,6 +33,15 @@ Before extracting an archive, run `shasum -a 256 ARCHIVE` on macOS or
 the digest matches the entry for that filename in `SHA256SUMS`. Extract the
 verified archive and place `onedp` in a directory on your `PATH`.
 
+For releases with build provenance attestations, sign in to the
+[GitHub CLI](https://cli.github.com/) and verify the archive:
+
+```sh
+gh attestation verify ARCHIVE --repo data-and-agents/onedp --signer-workflow data-and-agents/onedp/.github/workflows/release.yml
+```
+
+Releases v0.1.0 to v0.3.0 have no attestations.
+
 The macOS binary is ad hoc signed. If Gatekeeper blocks it,
 [install from source](#install-from-source).
 
