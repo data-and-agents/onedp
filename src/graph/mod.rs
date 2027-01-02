@@ -69,7 +69,7 @@ pub(crate) enum Command {
         #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=100))]
         limit: u32,
     },
-    /// Summarize dataset coverage and list entity IDs.
+    /// Summarize COCO dataset coverage and list COCO entity IDs.
     Context {
         snapshot: i64,
         #[arg(long)]

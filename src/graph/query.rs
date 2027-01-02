@@ -230,6 +230,11 @@ pub(super) fn execute(pipeline: &Pipeline, command: Command) -> Result<Value> {
                 "snapshot": snapshot, "config_status": graph.config.status,
                 "dataset": selection, "datasets": datasets, "entities": entities,
                 "interoperability": interoperability,
+                "coverage": {
+                    "legacy_dataset_scope": "coco", "coco_config": graph.config.status,
+                    "schema_candidates": schemas, "scan_truncated": graph.discovery.truncated,
+                    "next_queries": ["graph discover", "graph interop", "graph profile", "graph trace"],
+                },
                 "discovery": {"coco_candidates": coco, "other_candidates": schemas, "scan_truncated": graph.discovery.truncated},
             })
         }
