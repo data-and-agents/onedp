@@ -61,8 +61,14 @@ install command when the required crates are already cached.
 
 ## Set up the agent skill
 
+```sh
+onedp skill install
+```
+
+Installs the bundled `SKILL.md` to `~/.agents/skills/onedp/SKILL.md` (use `--dir` to override or `--force` to replace a differing file).
+
 <details>
-<summary>Install and use the skill</summary>
+<summary>Manual installation from release archive</summary>
 
 Download the `onedp-skill` archive from the
 [GitHub release](https://github.com/data-and-agents/onedp/releases) for your
