@@ -9,6 +9,9 @@ const DISCOVERY_SOURCE: u32 = 1;
 const INTEROP_SOURCE: u32 = 2;
 const INVALID_INTEROP_PATH: u32 = 3;
 
+// Config parsing affects the cached descriptor independently of the graph JSON format.
+const DESCRIPTOR_EXTRACTOR: &str = "graph/4-dataset-sources/1";
+
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS graph_paths(path TEXT PRIMARY KEY,digest TEXT NOT NULL,
       size INTEGER NOT NULL,kind INTEGER NOT NULL,basename TEXT NOT NULL) WITHOUT ROWID;
@@ -175,11 +178,13 @@ impl PathIndex<'_> {
     }
 }
 
-fn descriptor(db: &Connection, root: &str) -> Result<Option<Descriptor>> {
+fn descriptor(db: &Connection, root: &str, allow_previous: bool) -> Result<Option<Descriptor>> {
     let hash: Option<String> = db
         .query_row(
-            "SELECT descriptor FROM graph_versions WHERE root=?1 AND extractor=?2",
-            params![root, EXTRACTOR],
+            "SELECT descriptor FROM graph_versions WHERE root=?1
+             AND (extractor=?2 OR (?3 AND extractor=?4))
+             ORDER BY (extractor=?2) DESC LIMIT 1",
+            params![root, DESCRIPTOR_EXTRACTOR, allow_previous, EXTRACTOR],
             |r| r.get(0),
         )
         .optional()?;
@@ -199,7 +204,7 @@ fn pinned(db: &Connection, id: i64, root: &str) -> Result<Option<Descriptor>> {
             |r| r.get::<_, bool>(0),
         )?
     {
-        return descriptor(db, root);
+        return descriptor(db, root, true);
     }
     Ok(None)
 }
@@ -233,7 +238,7 @@ fn advance(
         _ => None,
     };
     let changed = if let Some((old, old_root)) = previous {
-        base = descriptor(db, &old_root)?;
+        base = descriptor(db, &old_root, false)?;
         pipeline.visit_manifest_changes(old, id, |path, a, b| {
             if a.map(|v| (&v.digest, v.size)) == b.map(|v| (&v.digest, v.size)) {
                 return Ok(());
@@ -455,7 +460,11 @@ pub(super) fn index(
     };
     let mut changes = 0;
     let mut checked = 0;
-    let existing = if rebuild { None } else { descriptor(db, root)? };
+    let existing = if rebuild {
+        None
+    } else {
+        descriptor(db, root, false)?
+    };
     let desc = if let Some(desc) = existing {
         indexer.reused = desc.discovery.part.calls
             + desc.interop.calls
@@ -510,7 +519,7 @@ pub(super) fn index(
         };
         db.execute(
             "INSERT OR REPLACE INTO graph_versions VALUES(?1,?2,?3)",
-            params![root, EXTRACTOR, store(db, &desc)?],
+            params![root, DESCRIPTOR_EXTRACTOR, store(db, &desc)?],
         )?;
         desc
     };

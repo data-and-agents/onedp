@@ -137,3 +137,8 @@ Use `--after ID` to continue a truncated list. A dataset may appear with
 unknown coverage when its file is missing. Imported observations identify
 their saved artifact. The [metadata format](onedp-dataset-metadata.md)
 describes key, schema, metric, and partition coverage.
+
+When upgrading an index that predates dataset source declarations,
+`graph datasets` can read the existing dataset list. Run
+`onedp graph index SNAPSHOT` to add file and metadata evidence for that
+saved snapshot. The command uses the saved configuration and files.

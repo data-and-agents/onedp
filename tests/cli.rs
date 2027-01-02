@@ -2870,3 +2870,47 @@ fn versioned_datasets_pin_file_and_external_evidence() {
         external
     );
 }
+
+#[test]
+fn dataset_projection_upgrades_old_index_on_ordinary_index() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--graph"]);
+    fs::write(root.join("orders.csv"), "id,value\n1,7\n").unwrap();
+    fs::write(
+        root.join("onedp-graph.json"),
+        r#"{
+        "dataset_sources":{"schema_version":1,"files":[
+            {"namespace":"demo","name":"orders","path":"orders.csv"}
+         ],"metadata":["absent.json"]}
+    }"#,
+    )
+    .unwrap();
+    run(&root, &["snapshot"]);
+    let fresh = graph(&root, &["datasets", "1"]);
+    let path = root.join(".onedp/graph.sqlite3");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "
+        DROP TABLE dataset_graph_v1_sources;
+        DROP TABLE IF EXISTS dataset_graph_v1_metadata_snapshots;
+        DELETE FROM dataset_graph_v1_stamps;
+        UPDATE graph_versions SET extractor='graph/4';
+    ",
+    )
+    .unwrap();
+    drop(db);
+
+    let before = graph(&root, &["datasets", "1"]);
+    assert_eq!(before["sources"], serde_json::json!([]));
+    assert_eq!(before["items"], serde_json::json!([]));
+    graph(&root, &["index", "1"]);
+    assert_eq!(graph(&root, &["datasets", "1"]), fresh);
+    graph(&root, &["index", "1"]);
+    assert_eq!(graph(&root, &["datasets", "1"]), fresh);
+
+    let db = rusqlite::Connection::open(path).unwrap();
+    let descriptors: i64 = db
+        .query_row("SELECT COUNT(*) FROM graph_versions", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(descriptors, 2);
+}
