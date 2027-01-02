@@ -3,7 +3,7 @@ use pipeline::{Pipeline, Version};
 use serde::Serialize;
 use std::{
     env, fmt,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::PathBuf,
     process::ExitCode,
 };
@@ -544,7 +544,7 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
                     }),
                 )?;
             } else {
-                out.write_all(shown.content.as_bytes())?;
+                write_human_text(&mut out, &shown.content)?;
             }
         }
         Command::Diff {
@@ -564,7 +564,7 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
                 if json {
                     write_json(&mut out, &outcome)?;
                 } else {
-                    out.write_all(outcome.diff.as_bytes())?;
+                    write_human_text(&mut out, &outcome.diff)?;
                 }
             } else if !json && (page.limit.is_some() || page.all) {
                 // Preserve strict streaming bound when --limit is explicitly requested in human mode.
@@ -680,6 +680,20 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn write_human_text(out: &mut impl Write, text: &str) -> io::Result<()> {
+    if !io::stdout().is_terminal() {
+        return out.write_all(text.as_bytes());
+    }
+    for ch in text.chars() {
+        if ch == '\n' || ch == '\t' || !ch.is_control() {
+            write!(out, "{ch}")?;
+        } else {
+            write!(out, "\\u{{{:x}}}", ch as u32)?;
+        }
+    }
+    Ok(())
 }
 
 fn record_change(path: &str, old: Option<&Version>, new: Option<&Version>) -> Change {

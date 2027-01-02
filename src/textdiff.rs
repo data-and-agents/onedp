@@ -7,58 +7,76 @@ enum Op {
     Insert,
 }
 
-fn myers_ops(old: &[&str], new: &[&str]) -> Vec<Op> {
+/// Maximum edit distance explored before falling back to a replace-all diff.
+/// Trace memory is about 4 * MAX_EDIT^2 bytes, and work is O(MAX_EDIT^2).
+const MAX_EDIT: usize = 2048;
+
+fn myers_ops(old: &[&str], new: &[&str]) -> Option<Vec<Op>> {
     let n = old.len();
     let m = new.len();
     if n == 0 {
-        return vec![Op::Insert; m];
+        return Some(vec![Op::Insert; m]);
     }
     if m == 0 {
-        return vec![Op::Delete; n];
+        return Some(vec![Op::Delete; n]);
     }
-    let max = n + m;
-    let offset = max as isize;
-    let mut v = vec![0usize; 2 * max + 1];
-    let mut trace: Vec<Vec<usize>> = Vec::new();
+    let max = (n + m).min(MAX_EDIT);
+    // trace[d] holds the d+1 diagonals k = -d, -d+2, ..., d.
+    let mut trace: Vec<Vec<u32>> = Vec::new();
+    let mut v = vec![0u32; 1];
+    let mut found: Option<usize> = None;
 
     'outer: for d in 0..=max {
         trace.push(v.clone());
         let d_i = d as isize;
+        let mut next = vec![0u32; d + 1];
         let mut k = -d_i;
         while k <= d_i {
-            let idx = (k + offset) as usize;
-            let mut x = if k == -d_i || (k != d_i && v[idx - 1] < v[idx + 1]) {
-                v[idx + 1]
-            } else {
-                v[idx - 1] + 1
-            };
+            let slot = ((k + d_i) / 2) as usize;
+            let mut x =
+                if k == -d_i || (k != d_i && diag(&v, d - 1, k - 1) < diag(&v, d - 1, k + 1)) {
+                    if d == 0 {
+                        0
+                    } else {
+                        diag(&v, d - 1, k + 1) as usize
+                    }
+                } else {
+                    diag(&v, d - 1, k - 1) as usize + 1
+                };
             let mut y = (x as isize - k) as usize;
             while x < n && y < m && old[x] == new[y] {
                 x += 1;
                 y += 1;
             }
-            v[idx] = x;
+            next[slot] = x as u32;
             if x >= n && y >= m {
+                found = Some(d);
                 break 'outer;
             }
             k += 2;
         }
+        if found.is_some() {
+            break 'outer;
+        }
+        v = next;
     }
+    found?;
 
     let mut ops = Vec::new();
     let mut x = n;
     let mut y = m;
     for d in (1..trace.len()).rev() {
+        let prev_d = d - 1;
         let prev = &trace[d];
-        let d_i = d as isize;
         let k = x as isize - y as isize;
-        let idx = (k + offset) as usize;
-        let prev_k = if k == -d_i || (k != d_i && prev[idx - 1] < prev[idx + 1]) {
+        let prev_k = if k == -(d as isize)
+            || (k != d as isize && diag(prev, prev_d, k - 1) < diag(prev, prev_d, k + 1))
+        {
             k + 1
         } else {
             k - 1
         };
-        let prev_x = prev[(prev_k + offset) as usize];
+        let prev_x = diag(prev, prev_d, prev_k) as usize;
         let prev_y = (prev_x as isize - prev_k) as usize;
         while x > prev_x && y > prev_y {
             ops.push(Op::Equal);
@@ -79,7 +97,12 @@ fn myers_ops(old: &[&str], new: &[&str]) -> Vec<Op> {
         y -= 1;
     }
     ops.reverse();
-    ops
+    Some(ops)
+}
+
+fn diag(row: &[u32], d: usize, k: isize) -> u32 {
+    let slot = ((k + d as isize) / 2) as usize;
+    row[slot]
 }
 
 fn split_lines(text: &str) -> Vec<&str> {
@@ -87,6 +110,13 @@ fn split_lines(text: &str) -> Vec<&str> {
         return Vec::new();
     }
     text.split_inclusive('\n').collect()
+}
+
+fn replace_ops(old: usize, new: usize) -> Vec<Op> {
+    let mut ops = Vec::with_capacity(old + new);
+    ops.extend(std::iter::repeat_n(Op::Delete, old));
+    ops.extend(std::iter::repeat_n(Op::Insert, new));
+    ops
 }
 
 pub(crate) fn unified_diff(
@@ -101,7 +131,30 @@ pub(crate) fn unified_diff(
     }
     let old_lines = split_lines(old);
     let new_lines = split_lines(new);
-    let ops = myers_ops(&old_lines, &new_lines);
+
+    let mut prefix = 0;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < old_lines.len() - prefix
+        && suffix < new_lines.len() - prefix
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let old_mid = &old_lines[prefix..old_lines.len() - suffix];
+    let new_mid = &new_lines[prefix..new_lines.len() - suffix];
+    let middle =
+        myers_ops(old_mid, new_mid).unwrap_or_else(|| replace_ops(old_mid.len(), new_mid.len()));
+
+    let mut ops = Vec::with_capacity(prefix + middle.len() + suffix);
+    ops.extend(std::iter::repeat_n(Op::Equal, prefix));
+    ops.extend(middle);
+    ops.extend(std::iter::repeat_n(Op::Equal, suffix));
 
     struct Item<'a> {
         op: Op,
@@ -234,5 +287,37 @@ mod tests {
         assert!(added.contains("@@ -0,0 +1,1 @@\n+hello\n"));
         let deleted = unified_diff("a/old.txt", "/dev/null", "bye\n", "", 3);
         assert!(deleted.contains("@@ -1,1 +0,0 @@\n-bye\n"));
+    }
+
+    #[test]
+    fn shared_prefix_and_suffix_keep_line_numbers() {
+        let old = "keep\na\nb\ntail\n";
+        let new = "keep\na\nc\ntail\n";
+        let diff = unified_diff("a/x", "b/x", old, new, 3);
+        assert!(diff.contains("@@ -1,4 +1,4 @@\n"), "{diff}");
+        assert!(diff.contains("-b\n+c\n"), "{diff}");
+    }
+
+    #[test]
+    fn worst_case_fully_different_lines_stays_bounded() {
+        let old: String = (0..12_000).map(|i| format!("o{i}\n")).collect();
+        let new: String = (0..12_000).map(|i| format!("n{i}\n")).collect();
+        assert!(old.len() > 60_000 && new.len() > 60_000);
+        let diff = unified_diff("a/x", "b/x", &old, &new, 3);
+        assert!(diff.starts_with("--- a/x\n+++ b/x\n"));
+        assert!(diff.contains("-o0\n"));
+        assert!(diff.contains("+n0\n"));
+        assert!(diff.contains("-o11999\n"));
+        assert!(diff.contains("+n11999\n"));
+        let removed = diff
+            .lines()
+            .filter(|l| l.starts_with('-') && !l.starts_with("---"))
+            .count();
+        let added = diff
+            .lines()
+            .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
+            .count();
+        assert_eq!(removed, 12_000);
+        assert_eq!(added, 12_000);
     }
 }
