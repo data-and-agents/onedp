@@ -84,12 +84,14 @@ cp onedp/SKILL.md "$skill_dir/SKILL.md"
 From a source checkout, use [`skills/onedp/SKILL.md`](skills/onedp/SKILL.md)
 as the source file.
 
+</details>
+
 Start a new session after installing the skill. In Codex, select it with
 `$onedp` or ask in plain language.
 
 > Help me use onedp to track changes and recover files in my project.
 
-</details>
+`onedp skill install` is not in the published 0.4.0 release. Use a build from this source until a later release includes it. Manual installation from the release archive stays available.
 
 ## Preview a capture
 
