@@ -3224,6 +3224,39 @@ fn text_above_hard_limit_hints_external_restore_only() {
     assert!(!hint.contains("--max-bytes"));
 }
 #[test]
+fn oversized_working_file_in_text_diff_hints_inspect_not_restore() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    fs::write(root.join("grow.txt"), "small\n").unwrap();
+    run(&root, &["snapshot", "-m", "small"]);
+    let big = "x".repeat(1024 * 1024 + 10);
+    fs::write(root.join("grow.txt"), &big).unwrap();
+    fs::write(root.join("unsaved.txt"), &big).unwrap();
+    for path in ["grow.txt", "unsaved.txt"] {
+        let output = invoke(&root, &["diff", "1", "--text", "--path", path, "--json"]);
+        assert_eq!(output.status.code(), Some(1), "path={path}");
+        let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(err["error"]["reason"], "file_too_large", "path={path}");
+        assert_eq!(
+            err["error"]["hint"], "Inspect the working file directly.",
+            "path={path}"
+        );
+    }
+    // A saved oversized file keeps the external-restore hint.
+    run(&root, &["snapshot", "-m", "big"]);
+    let output = invoke(
+        &root,
+        &["diff", "1", "2", "--text", "--path", "grow.txt", "--json"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(
+        err["error"]["hint"],
+        "Restore the file to a fresh path outside the pipeline."
+    );
+}
+
+#[test]
 fn config_pattern_and_size_errors_have_stable_reasons() {
     let (_scratch, root) = fixture();
     run(&root, &["init", "--no-graph"]);
