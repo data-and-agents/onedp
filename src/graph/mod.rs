@@ -1,4 +1,5 @@
 mod coco;
+mod datasets;
 mod discovery;
 mod interop;
 mod profile;
@@ -74,6 +75,18 @@ pub(crate) enum Command {
         snapshot: i64,
         #[arg(long)]
         dataset: Option<String>,
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=100))]
+        limit: u32,
+    },
+    /// List or compare indexed dataset versions.
+    Datasets {
+        snapshot: i64,
+        #[arg(long, conflicts_with = "after")]
+        id: Option<String>,
+        #[arg(long, requires = "id")]
+        from: Option<i64>,
+        #[arg(long)]
+        after: Option<String>,
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=100))]
         limit: u32,
     },
@@ -421,6 +434,7 @@ pub(crate) struct IndexReport {
 }
 
 pub(crate) fn index(pipeline: &Pipeline, snapshot: i64, rebuild: bool) -> Result<IndexReport> {
+    pipeline.require_snapshot(Some(snapshot))?;
     let root = pipeline.manifest_root(snapshot)?;
     let mut db = open(
         pipeline,
@@ -462,6 +476,10 @@ pub(crate) fn index(pipeline: &Pipeline, snapshot: i64, rebuild: bool) -> Result
         extracted: 0,
     };
     let graph = indexer.build(&files)?;
+    if datasets::start(&tx, snapshot, rebuild)? {
+        datasets::coco_entries(&tx, snapshot, graph.datasets.keys())?;
+        datasets::finish(&tx, snapshot)?;
+    }
     tx.execute(
         "INSERT OR REPLACE INTO graphs VALUES (?1, ?2, ?3, ?4)",
         params![
