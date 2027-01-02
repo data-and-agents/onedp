@@ -2981,3 +2981,44 @@ fn nul_argument_is_invalid_config_and_included_secret_hint_avoids_ignore() {
         assert!(!hint.contains("--allow-secret"));
     }
 }
+
+#[test]
+fn config_pattern_and_size_errors_have_stable_reasons() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    fs::write(root.join("onedp.json"), "{\"include\":[\"{bad\"]}\n").unwrap();
+    for args in [&["preview", "--json"][..], &["snapshot", "--json"][..]] {
+        let output = invoke(&root, args);
+        assert_eq!(output.status.code(), Some(1), "args={args:?}");
+        let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(
+            err["error"]["reason"], "invalid_config",
+            "args={args:?} err={err}"
+        );
+        assert_eq!(
+            err["error"]["message"],
+            "invalid capture pattern in ignore rules or onedp.json"
+        );
+    }
+
+    let mut big = String::from("{\"command\":[],\"include\":[]}");
+    big.push_str(&" ".repeat(65537 - big.len()));
+    fs::write(root.join("onedp.json"), big).unwrap();
+    for args in [&["preview", "--json"][..], &["snapshot", "--json"][..]] {
+        let output = invoke(&root, args);
+        assert_eq!(output.status.code(), Some(1), "args={args:?}");
+        let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(
+            err["error"]["reason"], "size_limit",
+            "args={args:?} err={err}"
+        );
+        assert_eq!(err["error"]["message"], "onedp.json exceeds 64 KiB");
+    }
+
+    fs::write(root.join("onedp.json"), "{\"command\":[]}\n").unwrap();
+    fs::write(root.join(".onedpignore"), "{bad\n").unwrap();
+    let output = invoke(&root, &["preview", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(err["error"]["reason"], "error");
+}
