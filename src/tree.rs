@@ -149,7 +149,11 @@ pub(crate) fn visit(
                     "refusing to snapshot likely secret {:?}; remove it from capture or explicitly pass --allow-secret",
                     entry.path
                 ),
-                Some("Run onedp preview to list refused files and exclude them in .onedpignore or move them outside the pipeline.".into()),
+                Some(if entry.reason == "config_include" {
+                    "Inspect the winning include in onedp.json or move the file outside the pipeline.".into()
+                } else {
+                    "Run onedp preview to list refused files and exclude them in .onedpignore or move them outside the pipeline.".into()
+                }),
             )
             .into());
         }

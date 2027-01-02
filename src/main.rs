@@ -337,7 +337,17 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
             return Err(AppError::refused(
                 ErrorReason::LikelySecret,
                 "capture would refuse likely secrets; review the preview and remove them from capture",
-                Some("Add secret paths to .onedpignore or move them outside the pipeline.".into()),
+                Some(
+                    if preview
+                        .entries
+                        .iter()
+                        .any(|entry| entry.action == tree::Action::Refuse && entry.reason == "config_include")
+                    {
+                        "Inspect the winning include in onedp.json or move the file outside the pipeline.".into()
+                    } else {
+                        "Add secret paths to .onedpignore or move them outside the pipeline.".into()
+                    },
+                ),
             )
             .into());
         }
