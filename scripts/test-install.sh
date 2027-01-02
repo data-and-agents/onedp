@@ -6,7 +6,7 @@ set -u
 installer="$(cd "$(dirname "$0")/.." && pwd)/install.sh"
 [ $# -ge 1 ] && installer="$1"
 work="$(mktemp -d "${TMPDIR:-/tmp}/onedp-install-test.XXXXXX")"
-trap 'rm -rf "$work"' EXIT
+trap 'chmod u+rwx "$work/home/.agents/skills/onedp" 2>/dev/null; rm -rf "$work"' EXIT
 pass=0
 fail=0
 
@@ -119,6 +119,19 @@ cp "$skill" "$work/skill-edited"
 run --skill; rc=$?
 [ $rc = 0 ] && cmp -s "$skill" "$work/skill-edited" && grep -q "Left it unchanged" "$work/out"; rc=$?
 check "$rc" "--skill leaves a differing existing skill unchanged"
+
+# Unwritable skill directory with an existing older CLI.
+fresh_home
+run --version v0.2.0
+cp "$bin" "$work/cli-before"
+mkdir -p "$work/home/.agents/skills/onedp"
+chmod 555 "$work/home/.agents/skills/onedp"
+run --version v0.3.0 --skill; rc=$?
+chmod 755 "$work/home/.agents/skills/onedp"
+[ $rc != 0 ] && cmp -s "$bin" "$work/cli-before" && [ ! -e "$skill" ]; rc=$?
+check "$rc" "unwritable skill directory fails and keeps the existing CLI bytes"
+[ -z "$(find "$work/home" -name '.onedp.install.*' -o -name '.SKILL.md.install.*')" ] && grep -q "Nothing was installed" "$work/err"; rc=$?
+check "$rc" "unwritable skill directory leaves no staging files and reports no install"
 
 # No staging files left behind.
 [ -z "$(find "$work/home" -name '.onedp.install.*' -o -name '.SKILL.md.install.*')" ]; rc=$?
