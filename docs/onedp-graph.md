@@ -114,3 +114,31 @@ that file. A COCO project can declare its annotation JSON and image root:
 
 A configured mapping can appear in discovery before the annotation source
 has been validated. Check the annotation source status in context.
+
+## Inspect versioned datasets
+
+Save a file declaration or a metadata artifact with the pipeline. This example
+adds a local CSV and a separately produced metadata artifact to the same graph.
+
+```json
+{
+  "dataset_sources": {
+    "schema_version": 1,
+    "files": [{"namespace":"demo","name":"orders","path":"orders.csv"}],
+    "metadata": ["observations.json"]
+  }
+}
+```
+
+Index the snapshot, list dataset IDs with `onedp graph datasets SNAPSHOT`, and
+inspect one with `onedp graph datasets SNAPSHOT --id dataset:demo:orders`.
+Add `--from BEFORE` to compare the version with an older indexed snapshot.
+Use `--after ID` to continue a truncated list. A dataset may appear with
+unknown coverage when its file is missing. Imported observations identify
+their saved artifact. The [metadata format](onedp-dataset-metadata.md)
+describes key, schema, metric, and partition coverage.
+
+When upgrading an index that predates dataset source declarations,
+`graph datasets` can read the existing dataset list. Run
+`onedp graph index SNAPSHOT` to add file and metadata evidence for that
+saved snapshot. The command uses the saved configuration and files.

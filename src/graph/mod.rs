@@ -1,4 +1,5 @@
 mod coco;
+mod dataset_metadata;
 mod datasets;
 mod discovery;
 mod interop;
@@ -215,7 +216,9 @@ enum SourceStatus {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    #[serde(default)]
     datasets: Vec<DatasetConfig>,
+    dataset_sources: Option<dataset_metadata::Sources>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -257,7 +260,10 @@ fn valid_evidence_path(path: &str) -> bool {
 impl Config {
     fn valid(&self) -> bool {
         let mut ids = BTreeSet::new();
-        self.datasets.len() <= 100
+        self.dataset_sources
+            .as_ref()
+            .is_none_or(dataset_metadata::Sources::valid)
+            && self.datasets.len() <= 100
             && self.datasets.iter().all(|dataset| {
                 let mut images = BTreeSet::new();
                 valid_dataset(&dataset.id)
@@ -478,6 +484,7 @@ pub(crate) fn index(pipeline: &Pipeline, snapshot: i64, rebuild: bool) -> Result
     let graph = indexer.build(&files)?;
     if datasets::start(&tx, snapshot, rebuild)? {
         datasets::coco_entries(&tx, snapshot, graph.datasets.keys())?;
+        dataset_metadata::index(pipeline, &tx, snapshot)?;
         datasets::finish(&tx, snapshot)?;
     }
     tx.execute(

@@ -2793,3 +2793,124 @@ fn tabular_context_explains_empty_coco_projection() {
     assert_eq!(context["coverage"]["coco_config"], "missing");
     assert_eq!(context["coverage"]["schema_candidates"], 1);
 }
+
+#[test]
+fn versioned_datasets_pin_file_and_external_evidence() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--graph"]);
+    fs::write(
+        root.join("onedp-graph.json"),
+        r#"{
+        "dataset_sources":{"schema_version":1,"files":[
+            {"namespace":"demo","name":"local","path":"orders.csv",
+            "key":{"fields":["id"],"coverage":"unknown"}}
+        ],"metadata":["metadata.json","missing.json"]}
+    }"#,
+    )
+    .unwrap();
+    fs::write(root.join("orders.csv"), "id,total\n1,4\n").unwrap();
+    fs::write(
+        root.join("metadata.json"),
+        include_str!("fixtures/dataset-metadata/complete.json"),
+    )
+    .unwrap();
+    run(&root, &["snapshot"]);
+    let list = graph(&root, &["datasets", "1", "--limit", "1"]);
+    assert_eq!(list["items"][0]["id"], "dataset:demo:local");
+    assert_eq!(list["next_after"], "dataset:demo:local");
+    assert_eq!(list["sources"][1]["status"], "missing");
+    let list = graph(&root, &["datasets", "1", "--after", "dataset:demo:local"]);
+    assert_eq!(list["items"][0]["id"], "dataset:demo:orders");
+    let local = graph(&root, &["datasets", "1", "--id", "dataset:demo:local"]);
+    assert_eq!(
+        local["current"]["observation"]["schema"]["fields"][0]["path"][0],
+        "id"
+    );
+    assert_eq!(
+        local["current"]["observation"]["key"]["coverage"],
+        "unknown"
+    );
+
+    fs::write(
+        root.join("metadata.json"),
+        include_str!("fixtures/dataset-metadata/one-changed-partition.json"),
+    )
+    .unwrap();
+    run(&root, &["snapshot"]);
+    let external = graph(
+        &root,
+        &[
+            "datasets",
+            "2",
+            "--id",
+            "dataset:demo:orders",
+            "--from",
+            "1",
+        ],
+    );
+    assert_eq!(external["same_exact_version"], false);
+    let local = graph(
+        &root,
+        &["datasets", "2", "--id", "dataset:demo:local", "--from", "1"],
+    );
+    assert_eq!(local["same_exact_version"], true);
+    graph(&root, &["index", "1", "--rebuild"]);
+    assert_eq!(
+        graph(
+            &root,
+            &[
+                "datasets",
+                "2",
+                "--id",
+                "dataset:demo:orders",
+                "--from",
+                "1"
+            ]
+        ),
+        external
+    );
+}
+
+#[test]
+fn dataset_projection_upgrades_old_index_on_ordinary_index() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--graph"]);
+    fs::write(root.join("orders.csv"), "id,value\n1,7\n").unwrap();
+    fs::write(
+        root.join("onedp-graph.json"),
+        r#"{
+        "dataset_sources":{"schema_version":1,"files":[
+            {"namespace":"demo","name":"orders","path":"orders.csv"}
+         ],"metadata":["absent.json"]}
+    }"#,
+    )
+    .unwrap();
+    run(&root, &["snapshot"]);
+    let fresh = graph(&root, &["datasets", "1"]);
+    let path = root.join(".onedp/graph.sqlite3");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "
+        DROP TABLE dataset_graph_v1_sources;
+        DROP TABLE IF EXISTS dataset_graph_v1_metadata_snapshots;
+        DELETE FROM dataset_graph_v1_stamps;
+        UPDATE graph_versions SET extractor='graph/4';
+    ",
+    )
+    .unwrap();
+    drop(db);
+
+    let before = graph(&root, &["datasets", "1"]);
+    assert_eq!(before["sources"], serde_json::json!([]));
+    assert_eq!(before["items"], serde_json::json!([]));
+    graph(&root, &["index", "1"]);
+    assert_eq!(graph(&root, &["datasets", "1"]), fresh);
+    graph(&root, &["index", "1"]);
+    assert_eq!(graph(&root, &["datasets", "1"]), fresh);
+
+    let db = rusqlite::Connection::open(path).unwrap();
+    let descriptors: i64 = db
+        .query_row("SELECT COUNT(*) FROM graph_versions", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(descriptors, 2);
+}

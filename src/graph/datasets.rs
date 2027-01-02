@@ -5,9 +5,14 @@ use serde_json::{json, Value};
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS dataset_graph_v1_snapshots(snapshot INTEGER PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS dataset_graph_v1_metadata_snapshots(snapshot INTEGER PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS dataset_graph_v1_stamps(
         snapshot INTEGER NOT NULL, id TEXT NOT NULL, version TEXT NOT NULL,
         observation TEXT NOT NULL, PRIMARY KEY(snapshot,id)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS dataset_graph_v1_sources(
+        snapshot INTEGER NOT NULL, path TEXT NOT NULL, status TEXT NOT NULL,
+        PRIMARY KEY(snapshot,path)
     ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS dataset_graph_v1_versions(
         version TEXT PRIMARY KEY, content TEXT NOT NULL
@@ -17,7 +22,7 @@ const SCHEMA: &str = "
 pub(super) fn start(db: &Connection, snapshot: i64, rebuild: bool) -> Result<bool> {
     db.execute_batch(SCHEMA)?;
     let indexed = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM dataset_graph_v1_snapshots WHERE snapshot=?1)",
+        "SELECT EXISTS(SELECT 1 FROM dataset_graph_v1_metadata_snapshots WHERE snapshot=?1)",
         [snapshot],
         |row| row.get::<_, bool>(0),
     )?;
@@ -28,12 +33,33 @@ pub(super) fn start(db: &Connection, snapshot: i64, rebuild: bool) -> Result<boo
         "DELETE FROM dataset_graph_v1_stamps WHERE snapshot=?1",
         [snapshot],
     )?;
+    db.execute(
+        "DELETE FROM dataset_graph_v1_sources WHERE snapshot=?1",
+        [snapshot],
+    )?;
     Ok(true)
+}
+
+pub(super) fn source_status(
+    db: &Connection,
+    snapshot: i64,
+    path: &str,
+    status: &str,
+) -> Result<()> {
+    db.execute(
+        "INSERT OR REPLACE INTO dataset_graph_v1_sources VALUES (?1,?2,?3)",
+        params![snapshot, path, status],
+    )?;
+    Ok(())
 }
 
 pub(super) fn finish(db: &Connection, snapshot: i64) -> Result<()> {
     db.execute(
         "INSERT OR IGNORE INTO dataset_graph_v1_snapshots VALUES (?1)",
+        [snapshot],
+    )?;
+    db.execute(
+        "INSERT OR IGNORE INTO dataset_graph_v1_metadata_snapshots VALUES (?1)",
         [snapshot],
     )?;
     Ok(())
@@ -78,13 +104,16 @@ pub(super) fn coco_entries<'a>(
     Ok(())
 }
 
+fn table_exists(db: &Connection, name: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+        [name],
+        |row| row.get(0),
+    )?)
+}
+
 fn indexed(db: &Connection, snapshot: i64) -> Result<()> {
-    let exists = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='dataset_graph_v1_snapshots')",
-        [],
-        |row| row.get::<_, bool>(0),
-    )?;
-    if exists
+    if table_exists(db, "dataset_graph_v1_snapshots")?
         && db.query_row(
             "SELECT EXISTS(SELECT 1 FROM dataset_graph_v1_snapshots WHERE snapshot=?1)",
             [snapshot],
@@ -163,8 +192,19 @@ pub(super) fn query(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let truncated = items.len() > limit as usize;
     items.truncate(limit as usize);
+    let sources = if table_exists(db, "dataset_graph_v1_sources")? {
+        let mut stmt = db.prepare(
+            "SELECT path,status FROM dataset_graph_v1_sources WHERE snapshot=?1 ORDER BY path",
+        )?;
+        let rows = stmt.query_map([snapshot], |row| {
+            Ok(json!({"path": row.get::<_, String>(0)?, "status": row.get::<_, String>(1)?}))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
     let next_after = truncated.then(|| &items[items.len() - 1]["id"]);
     Ok(
-        json!({"snapshot": snapshot, "items": items, "truncated": truncated, "next_after": next_after}),
+        json!({"snapshot": snapshot, "items": items, "truncated": truncated, "next_after": next_after, "sources": sources}),
     )
 }

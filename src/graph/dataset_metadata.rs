@@ -1,0 +1,439 @@
+use super::{datasets, schema, unique_json, valid_evidence_path, Config, CONFIG};
+use crate::{pipeline::Pipeline, Result};
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+
+const MAX_ARTIFACT: u64 = 8 << 20;
+const MAX_TOTAL: u64 = 32 << 20;
+const MAX_DATASETS: usize = 256;
+const MAX_PARTITIONS: usize = 4096;
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Sources {
+    schema_version: u32,
+    #[serde(default)]
+    files: Vec<File>,
+    #[serde(default)]
+    metadata: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    namespace: String,
+    name: String,
+    path: String,
+    key: Option<Key>,
+    producer: Option<Producer>,
+    #[serde(default)]
+    metrics: Vec<FileMetric>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileMetric {
+    name: String,
+    unit: String,
+    definition: String,
+    path: String,
+    pointer: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Artifact {
+    schema_version: u32,
+    datasets: Vec<Observation>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Observation {
+    namespace: String,
+    name: String,
+    source: Source,
+    coverage: Coverage,
+    partitions: Vec<Partition>,
+    schema: Option<Schema>,
+    key: Option<Key>,
+    #[serde(default)]
+    metrics: Vec<Metric>,
+    producer: Option<Producer>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Source {
+    kind: SourceKind,
+    locator: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SourceKind {
+    File,
+    Postgresql,
+    Mongodb,
+    ObjectStorage,
+    Other,
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Coverage {
+    Complete,
+    Partial,
+    Unknown,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Partition {
+    id: String,
+    token: String,
+    strength: Strength,
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Strength {
+    Exact,
+    Opaque,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Schema {
+    coverage: Coverage,
+    fields: Vec<Field>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Field {
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+    nullable: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Key {
+    fields: Vec<String>,
+    coverage: Coverage,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Metric {
+    name: String,
+    unit: String,
+    definition: String,
+    coverage: Coverage,
+    value: Option<f64>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Producer {
+    Dbt { manifest: String, unique_id: String },
+    Declared { id: String },
+}
+
+fn identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn label(s: &str) -> bool {
+    !s.trim().is_empty() && s.len() <= 512 && !s.chars().any(char::is_control)
+}
+
+fn distinct<'a>(values: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut seen = BTreeSet::new();
+    values.into_iter().all(|s| label(s) && seen.insert(s))
+}
+
+fn valid_producer(producer: &Producer) -> bool {
+    match producer {
+        Producer::Dbt {
+            manifest,
+            unique_id,
+        } => valid_evidence_path(manifest) && label(unique_id),
+        Producer::Declared { id } => label(id),
+    }
+}
+
+fn pointer(path: &str) -> bool {
+    path.len() <= 512
+        && path.starts_with('/')
+        && !path.chars().any(char::is_control)
+        && path
+            .split('~')
+            .skip(1)
+            .all(|part| part.starts_with(['0', '1']))
+}
+
+impl Sources {
+    pub(super) fn valid(&self) -> bool {
+        self.schema_version == 1
+            && self.files.len() <= 100
+            && self.metadata.len() <= 16
+            && distinct(self.metadata.iter().map(String::as_str))
+            && self.metadata.iter().all(|path| valid_evidence_path(path))
+            && self.files.iter().all(|file| {
+                identifier(&file.namespace)
+                    && identifier(&file.name)
+                    && valid_evidence_path(&file.path)
+                    && schema::Format::for_path(&file.path).is_some()
+                    && file
+                        .key
+                        .as_ref()
+                        .is_none_or(|key| key.valid() && key.coverage == Coverage::Unknown)
+                    && file.producer.as_ref().is_none_or(valid_producer)
+                    && file.metrics.len() <= 64
+                    && distinct(file.metrics.iter().map(|metric| metric.name.as_str()))
+                    && file.metrics.iter().all(|metric| {
+                        label(&metric.unit)
+                            && label(&metric.definition)
+                            && valid_evidence_path(&metric.path)
+                            && pointer(&metric.pointer)
+                    })
+            })
+    }
+}
+
+impl Key {
+    fn valid(&self) -> bool {
+        (1..=64).contains(&self.fields.len()) && distinct(self.fields.iter().map(String::as_str))
+    }
+}
+
+impl Observation {
+    fn valid(&self) -> bool {
+        identifier(&self.namespace)
+            && identifier(&self.name)
+            && label(&self.source.locator)
+            && !self.source.locator.contains("://")
+            && (!matches!(self.source.kind, SourceKind::File)
+                || valid_evidence_path(&self.source.locator))
+            && self.partitions.len() <= MAX_PARTITIONS
+            && distinct(self.partitions.iter().map(|p| p.id.as_str()))
+            && self.partitions.iter().all(|p| label(&p.token))
+            && self.schema.as_ref().is_none_or(|schema| {
+                schema.fields.len() <= 256
+                    && distinct(schema.fields.iter().map(|field| field.name.as_str()))
+                    && schema.fields.iter().all(|field| label(&field.kind))
+            })
+            && self.key.as_ref().is_none_or(|key| {
+                key.valid()
+                    && self.schema.as_ref().is_none_or(|schema| {
+                        schema.coverage != Coverage::Complete
+                            || key
+                                .fields
+                                .iter()
+                                .all(|name| schema.fields.iter().any(|field| &field.name == name))
+                    })
+            })
+            && self.metrics.len() <= 64
+            && distinct(self.metrics.iter().map(|metric| metric.name.as_str()))
+            && self.metrics.iter().all(|metric| {
+                label(&metric.unit)
+                    && label(&metric.definition)
+                    && metric.value.is_none_or(f64::is_finite)
+                    && (metric.coverage != Coverage::Complete || metric.value.is_some())
+            })
+            && self.producer.as_ref().is_none_or(valid_producer)
+    }
+}
+
+fn id(namespace: &str, name: &str) -> String {
+    format!("dataset:{namespace}:{name}")
+}
+
+fn artifact(
+    pipeline: &Pipeline,
+    snapshot: i64,
+    path: &str,
+    remaining: &mut u64,
+) -> Result<(&'static str, Option<Artifact>)> {
+    let Some(version) = pipeline.saved_version(snapshot, path)? else {
+        return Ok(("missing", None));
+    };
+    if version.size > MAX_ARTIFACT || version.size > *remaining {
+        return Ok(("limit_exceeded", None));
+    }
+    *remaining -= version.size;
+    let Some(json) = unique_json::parse(&pipeline.evidence_bytes(&version)?) else {
+        return Ok(("invalid", None));
+    };
+    if json
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|v| v != 1)
+    {
+        return Ok(("unsupported", None));
+    }
+    let Ok(parsed) = serde_json::from_value::<Artifact>(json) else {
+        return Ok(("invalid", None));
+    };
+    if parsed.schema_version != 1
+        || parsed.datasets.len() > MAX_DATASETS
+        || !parsed.datasets.iter().all(Observation::valid)
+    {
+        return Ok(("invalid", None));
+    }
+    Ok(("available", Some(parsed)))
+}
+
+fn saved_metric(
+    pipeline: &Pipeline,
+    snapshot: i64,
+    metric: &FileMetric,
+) -> Result<serde_json::Value> {
+    let version = pipeline.saved_version(snapshot, &metric.path)?;
+    let (value, unknown_reason) = match version.as_ref() {
+        None => (None, Some("missing")),
+        Some(version) if version.size > 256 << 10 => (None, Some("byte_limit")),
+        Some(version) => match unique_json::parse(&pipeline.evidence_bytes(version)?) {
+            None => (None, Some("invalid_json")),
+            Some(json) => match json
+                .pointer(&metric.pointer)
+                .and_then(serde_json::Value::as_f64)
+            {
+                Some(value) => (Some(value), None),
+                None => (None, Some("missing_or_non_numeric")),
+            },
+        },
+    };
+    Ok(json!({
+        "name": metric.name, "unit": metric.unit, "definition": metric.definition,
+        "path": metric.path, "pointer": metric.pointer, "version": version,
+        "value": value, "unknown_reason": unknown_reason,
+        "coverage": if value.is_some() { "complete" } else { "unknown" },
+    }))
+}
+
+pub(super) fn index(pipeline: &Pipeline, db: &Connection, snapshot: i64) -> Result<()> {
+    let Some(version) = pipeline.saved_version(snapshot, CONFIG)? else {
+        return Ok(());
+    };
+    if version.size > 64 << 10 {
+        return Ok(());
+    }
+    let config = unique_json::parse(&pipeline.evidence_bytes(&version)?)
+        .and_then(|json| serde_json::from_value::<Config>(json).ok());
+    let Some(config) = config.filter(Config::valid) else {
+        return Ok(());
+    };
+    let Some(sources) = config.dataset_sources else {
+        return Ok(());
+    };
+
+    let mut remaining = MAX_TOTAL;
+    let mut imported = BTreeMap::new();
+    let mut counts = BTreeMap::new();
+    for file in &sources.files {
+        *counts.entry(id(&file.namespace, &file.name)).or_insert(0) += 1;
+    }
+    for path in &sources.metadata {
+        let (status, artifact) = artifact(pipeline, snapshot, path, &mut remaining)?;
+        datasets::source_status(db, snapshot, path, status)?;
+        if let Some(artifact) = artifact {
+            for observation in &artifact.datasets {
+                *counts
+                    .entry(id(&observation.namespace, &observation.name))
+                    .or_insert(0) += 1;
+            }
+            imported.insert(path, artifact.datasets);
+        }
+    }
+    for (path, observations) in imported {
+        let mut ambiguous = false;
+        for mut observation in observations {
+            let id = id(&observation.namespace, &observation.name);
+            if counts[&id] != 1 {
+                ambiguous = true;
+                continue;
+            }
+            observation
+                .partitions
+                .sort_unstable_by(|a, b| a.id.cmp(&b.id));
+            let exact = observation.coverage == Coverage::Complete
+                && observation
+                    .partitions
+                    .iter()
+                    .all(|part| part.strength == Strength::Exact);
+            datasets::put(
+                db,
+                snapshot,
+                &id,
+                json!({
+                    "namespace": observation.namespace, "name": observation.name,
+                    "source": observation.source, "partitions": observation.partitions,
+                }),
+                exact,
+                json!({
+                    "metadata_path": path, "coverage": observation.coverage, "version_exact": exact,
+                    "schema": observation.schema, "key": observation.key, "metrics": observation.metrics,
+                    "producer": observation.producer,
+                }),
+            )?;
+        }
+        if ambiguous {
+            datasets::source_status(db, snapshot, path, "ambiguous")?;
+        }
+    }
+    let mut metric_budget = 32 << 20;
+    for file in sources.files {
+        let id = id(&file.namespace, &file.name);
+        if counts[&id] != 1 {
+            datasets::source_status(db, snapshot, &id, "ambiguous")?;
+            continue;
+        }
+        let version = pipeline.saved_version(snapshot, &file.path)?;
+        let schema = version
+            .as_ref()
+            .map(|version| {
+                schema::probe(
+                    schema::Format::for_path(&file.path).expect("validated format"),
+                    &pipeline.evidence_blob(version)?,
+                )
+            })
+            .transpose()?;
+        let exact = version.is_some();
+        let mut metrics = Vec::new();
+        for metric in &file.metrics {
+            let status = if metric_budget >= 256 << 10 {
+                metric_budget -= 256 << 10;
+                saved_metric(pipeline, snapshot, metric)?
+            } else {
+                json!({"name": metric.name, "unit": metric.unit, "definition": metric.definition,
+                    "coverage": "unknown", "value": null, "unknown_reason": "snapshot_byte_limit"})
+            };
+            metrics.push(status);
+        }
+        datasets::put(
+            db,
+            snapshot,
+            &id,
+            json!({
+                "namespace": file.namespace, "name": file.name,
+                "source": {"kind": "file", "locator": file.path},
+                "file_version": version,
+            }),
+            exact,
+            json!({
+                "coverage": if exact { "complete" } else { "unknown" }, "version_exact": exact,
+                "schema": schema, "key": file.key, "metrics": metrics, "producer": file.producer,
+            }),
+        )?;
+    }
+    Ok(())
+}

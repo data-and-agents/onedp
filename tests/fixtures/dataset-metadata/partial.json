@@ -1,0 +1,1 @@
+{"schema_version":1,"datasets":[{"namespace":"demo","name":"events","source":{"kind":"mongodb","locator":"analytics.events"},"coverage":"partial","partitions":[{"id":"sample","token":"observation-12","strength":"opaque"}],"key":{"fields":["_id"],"coverage":"unknown"}}]}
