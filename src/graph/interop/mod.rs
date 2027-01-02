@@ -321,6 +321,18 @@ impl Interop {
         });
     }
 
+    pub(super) fn dbt_resource(&self, manifest: &str, resource: &str) -> Option<&str> {
+        self.nodes.iter().find_map(|(id, node)| match node {
+            Node::DbtResource {
+                path,
+                unique_id,
+                resource_type: Some(_),
+                ..
+            } if path == manifest && unique_id == resource => Some(id.as_str()),
+            _ => None,
+        })
+    }
+
     pub fn summary(&self) -> Value {
         json!({
             "sources": self.sources.len(), "entities": self.nodes.len(), "edges": self.edges.len(),

@@ -137,3 +137,14 @@ Use `--after ID` to continue a truncated list. A dataset may appear with
 unknown coverage when its file is missing. Imported observations identify
 their saved artifact. The [metadata format](onedp-dataset-metadata.md)
 describes key, schema, metric, and partition coverage.
+
+Dataset inspection resolves an explicit dbt producer against resources from
+the saved manifest. An unresolved declaration retains its source. The
+recorded execution link identifies the run's before and after snapshots,
+exit code, and observed version of the dataset file or metadata artifact.
+A run can leave an unchanged or missing file. These links describe saved
+observations and do not attribute writes or causation to the command.
+
+Declare file metrics with a name, unit, definition, saved path and JSON
+pointer. The graph compares numerical values only when both observations
+have complete metric coverage and matching names, units and definitions.

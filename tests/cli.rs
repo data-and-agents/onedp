@@ -2870,3 +2870,100 @@ fn versioned_datasets_pin_file_and_external_evidence() {
         external
     );
 }
+
+#[test]
+fn dataset_producer_execution_and_metric_are_distinct_evidence() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--graph"]);
+    fs::write(root.join("manifest.json"), DBT_MANIFEST).unwrap();
+    fs::write(
+        root.join("onedp.json"),
+        r#"{"command":["sh","-c","cp input.csv orders.csv; cp total.json metrics.json"]}"#,
+    )
+    .unwrap();
+    fs::write(root.join("onedp-graph.json"), r#"{
+      "dataset_sources":{"schema_version":1,"files":[{
+        "namespace":"demo","name":"orders","path":"orders.csv",
+        "producer":{"kind":"dbt","manifest":"manifest.json","unique_id":"model.retail.daily_orders"},
+        "metrics":[{"name":"total","unit":"items","definition":"sum.v1","path":"metrics.json","pointer":"/total"}]
+      }]}
+    }"#).unwrap();
+    fs::write(root.join("input.csv"), "id,total\n1,4\n").unwrap();
+    fs::write(root.join("total.json"), r#"{"total":4}"#).unwrap();
+    run(&root, &["run"]);
+    fs::write(root.join("input.csv"), "id,total\n1,7\n").unwrap();
+    fs::write(root.join("total.json"), r#"{"total":7}"#).unwrap();
+    run(&root, &["run"]);
+    let result = graph(
+        &root,
+        &[
+            "datasets",
+            "4",
+            "--id",
+            "dataset:demo:orders",
+            "--from",
+            "2",
+        ],
+    );
+    assert_eq!(
+        result["current"]["producer_link"]["relation"],
+        "declared_producer"
+    );
+    assert!(result["current"]["producer_link"]["to"]
+        .as_str()
+        .unwrap()
+        .starts_with("dbt:resource:"));
+    assert_eq!(
+        result["current"]["recorded_execution"]["before_snapshot"],
+        3
+    );
+    assert_eq!(result["current"]["recorded_execution"]["exit_code"], 0);
+    assert_eq!(
+        result["current"]["recorded_execution"]["file_change"],
+        "changed"
+    );
+    assert_eq!(result["metric_comparisons"][0]["delta"], 3.0);
+}
+
+#[test]
+fn partial_inventory_cannot_establish_equality_or_deletion() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--graph"]);
+    fs::write(
+        root.join("onedp-graph.json"),
+        r#"{
+      "dataset_sources":{"schema_version":1,"metadata":["metadata.json"]}
+    }"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("metadata.json"),
+        include_str!("fixtures/dataset-metadata/partial.json"),
+    )
+    .unwrap();
+    run(&root, &["snapshot"]);
+    run(&root, &["snapshot"]);
+    let result = graph(
+        &root,
+        &[
+            "datasets",
+            "2",
+            "--id",
+            "dataset:demo:events",
+            "--from",
+            "1",
+        ],
+    );
+    assert_eq!(result["current"]["observation"]["coverage"], "partial");
+    assert_eq!(result["same_exact_version"], serde_json::Value::Null);
+    assert_ne!(result["baseline"]["version"], result["current"]["version"]);
+    fs::write(
+        root.join("metadata.json"),
+        r#"{"schema_version":1,"schema_version":1,"datasets":[]}"#,
+    )
+    .unwrap();
+    run(&root, &["snapshot"]);
+    let result = graph(&root, &["datasets", "3"]);
+    assert_eq!(result["sources"][0]["status"], "invalid");
+    assert_eq!(result["items"], serde_json::json!([]));
+}

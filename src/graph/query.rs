@@ -168,7 +168,15 @@ pub(super) fn execute(pipeline: &Pipeline, command: Command) -> Result<Value> {
             from,
             after,
             limit,
-        } => super::datasets::query(&tx, snapshot, id.as_deref(), from, after.as_deref(), limit)?,
+        } => super::datasets::query(
+            pipeline,
+            &tx,
+            snapshot,
+            id.as_deref(),
+            from,
+            after.as_deref(),
+            limit,
+        )?,
         Command::Interop { snapshot, limit } => {
             let graph = load(pipeline, &tx, snapshot, Scope::Interop)?;
             let mut response = graph.interop(snapshot)?.list(limit);

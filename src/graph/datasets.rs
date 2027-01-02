@@ -1,5 +1,5 @@
-use super::coco;
-use crate::Result;
+use super::{coco, load, Scope};
+use crate::{pipeline::Pipeline, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
@@ -146,7 +146,79 @@ fn get(db: &Connection, snapshot: i64, id: &str) -> Result<Option<Value>> {
     .transpose()
 }
 
+fn compare_metrics(before: &Value, after: &Value) -> Vec<Value> {
+    let old = before["observation"]["metrics"].as_array();
+    let new = after["observation"]["metrics"].as_array();
+    new.into_iter().flatten().map(|current| {
+        let prior = old.into_iter().flatten().find(|metric| metric["name"] == current["name"]);
+        let delta = prior
+            .filter(|prior| {
+                prior["unit"] == current["unit"] && prior["definition"] == current["definition"]
+                    && prior["coverage"] == "complete" && current["coverage"] == "complete"
+            })
+            .and_then(|prior| current["value"].as_f64().zip(prior["value"].as_f64()))
+            .map(|(current, prior)| current - prior)
+            .filter(|delta| delta.is_finite());
+        json!({"name": current["name"], "unit": current["unit"], "definition": current["definition"],
+            "baseline": prior, "current": current, "delta": delta})
+    }).collect()
+}
+
+fn inspected(
+    pipeline: &Pipeline,
+    db: &Connection,
+    snapshot: i64,
+    id: &str,
+) -> Result<Option<Value>> {
+    let Some(mut value) = get(db, snapshot, id)? else {
+        return Ok(None);
+    };
+    let producer = &value["observation"]["producer"];
+    let producer_link = match producer["kind"].as_str() {
+        Some("dbt") => {
+            let graph = load(pipeline, db, snapshot, Scope::Interop)?;
+            let target = graph.interoperability.as_ref().and_then(|interop| {
+                interop.dbt_resource(
+                    producer["manifest"].as_str()?,
+                    producer["unique_id"].as_str()?,
+                )
+            });
+            json!({"relation": "declared_producer", "from": id, "to": target,
+                "source": producer, "status": if target.is_some() { "observed" } else { "unresolved" }})
+        }
+        Some("declared") => json!({"relation": "declared_producer", "from": id,
+            "to": producer["id"], "status": "declared"}),
+        _ => Value::Null,
+    };
+    let observation = &value["observation"];
+    let path = observation["metadata_path"].as_str().or_else(|| {
+        (value["content"]["source"]["kind"] == "file")
+            .then(|| value["content"]["source"]["locator"].as_str())
+            .flatten()
+    });
+    let execution = match (path, pipeline.record(snapshot)?.run) {
+        (Some(path), Some(run)) => {
+            let before = pipeline.saved_version(run.before, path)?;
+            let after = pipeline.saved_version(snapshot, path)?;
+            let change = match (&before, &after) {
+                (_, None) => "missing",
+                (Some(a), Some(b)) if a == b => "unchanged",
+                _ => "changed",
+            };
+            json!({"relation": "recorded_execution_observation", "dataset_version": value["version"],
+                "path": path, "before_snapshot": run.before, "after_snapshot": snapshot,
+                "before_version": before, "after_version": after, "file_change": change,
+                "exit_code": run.exit_code})
+        }
+        _ => Value::Null,
+    };
+    value["producer_link"] = producer_link;
+    value["recorded_execution"] = execution;
+    Ok(Some(value))
+}
+
 pub(super) fn query(
+    pipeline: &Pipeline,
     db: &Connection,
     snapshot: i64,
     id: Option<&str>,
@@ -156,11 +228,11 @@ pub(super) fn query(
 ) -> Result<Value> {
     indexed(db, snapshot)?;
     if let Some(id) = id {
-        let current = get(db, snapshot, id)?;
+        let current = inspected(pipeline, db, snapshot, id)?;
         let baseline = from
             .map(|before| {
                 indexed(db, before)?;
-                get(db, before, id)
+                inspected(pipeline, db, before, id)
             })
             .transpose()?
             .flatten();
@@ -168,7 +240,12 @@ pub(super) fn query(
             (a["observation"]["version_exact"] == true && b["observation"]["version_exact"] == true)
                 .then(|| a["version"] == b["version"])
         });
+        let metrics = baseline
+            .as_ref()
+            .zip(current.as_ref())
+            .map(|(before, after)| compare_metrics(before, after));
         return Ok(json!({
+            "metric_comparisons": metrics,
             "snapshot": snapshot, "from": from, "current": current,
             "baseline": baseline, "same_exact_version": same_version,
         }));
