@@ -1310,7 +1310,14 @@ fn create_config(root: &Path) -> Result<()> {
     let path = root.join(tree::CONFIG);
     match path.symlink_metadata() {
         Ok(metadata) if metadata.is_file() => return Ok(()),
-        Ok(_) => return Err("onedp.json must be a regular file".into()),
+        Ok(_) => {
+            return Err(crate::AppError::error(
+                crate::ErrorReason::InvalidConfig,
+                "onedp.json must be a regular file",
+                None,
+            )
+            .into())
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
@@ -1444,12 +1451,22 @@ fn load_filter(root: &Path, allow_secrets: bool) -> Result<tree::Filter> {
         return Ok(filter);
     }
     if meta.len() > MAX_CONFIG {
-        return Err("onedp.json exceeds 64 KiB".into());
+        return Err(crate::AppError::error(
+            crate::ErrorReason::SizeLimit,
+            "onedp.json exceeds 64 KiB",
+            None,
+        )
+        .into());
     }
     let mut text = Vec::new();
     file.take(MAX_CONFIG + 1).read_to_end(&mut text)?;
     if text.len() as u64 > MAX_CONFIG {
-        return Err("onedp.json exceeds 64 KiB".into());
+        return Err(crate::AppError::error(
+            crate::ErrorReason::SizeLimit,
+            "onedp.json exceeds 64 KiB",
+            None,
+        )
+        .into());
     }
     let config: Config = parse_config(&text)?;
     filter.exclude = config.exclude;
@@ -1475,10 +1492,20 @@ fn parse_config(text: &[u8]) -> Result<Config> {
 
 fn read_config(db: &Connection, id: i64, packs: Option<&Path>) -> Result<Config> {
     let Version { size, digest, .. } =
-        lookup(db, format(db)? == manifest::FORMAT, id, tree::CONFIG)?
-            .ok_or("onedp.json must be a regular file in the pipeline")?;
+        lookup(db, format(db)? == manifest::FORMAT, id, tree::CONFIG)?.ok_or_else(|| {
+            crate::AppError::error(
+                crate::ErrorReason::InvalidConfig,
+                "onedp.json must be a regular file in the pipeline",
+                None,
+            )
+        })?;
     if size > MAX_CONFIG {
-        return Err("onedp.json exceeds 64 KiB".into());
+        return Err(crate::AppError::error(
+            crate::ErrorReason::SizeLimit,
+            "onedp.json exceeds 64 KiB",
+            None,
+        )
+        .into());
     }
     let mut text = Vec::new();
     pack::Payload::open(db, packs, &digest, size)?.copy_verified(&digest, &mut text)?;
