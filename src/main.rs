@@ -44,27 +44,93 @@ impl ErrorKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum ErrorReason {
+    Error,
+    InvalidUsage,
+    NotInitialized,
+    NoSnapshots,
+    SnapshotNotFound,
+    FileNotFound,
+    DestinationExists,
+    RestoreInsidePipeline,
+    LikelySecret,
+    InvalidConfig,
+    MissingCommand,
+    InvalidPath,
+    ReservedPath,
+    SizeLimit,
+    InvalidDeclaration,
+}
+
+impl ErrorReason {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::InvalidUsage => "invalid_usage",
+            Self::NotInitialized => "not_initialized",
+            Self::NoSnapshots => "no_snapshots",
+            Self::SnapshotNotFound => "snapshot_not_found",
+            Self::FileNotFound => "file_not_found",
+            Self::DestinationExists => "destination_exists",
+            Self::RestoreInsidePipeline => "restore_inside_pipeline",
+            Self::LikelySecret => "likely_secret",
+            Self::InvalidConfig => "invalid_config",
+            Self::MissingCommand => "missing_command",
+            Self::InvalidPath => "invalid_path",
+            Self::ReservedPath => "reserved_path",
+            Self::SizeLimit => "size_limit",
+            Self::InvalidDeclaration => "invalid_declaration",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct AppError {
     pub kind: ErrorKind,
+    pub reason: ErrorReason,
     pub message: String,
+    pub hint: Option<String>,
     pub run: Option<pipeline::RunFailure>,
 }
 
 #[allow(dead_code)]
 impl AppError {
-    pub(crate) fn usage(message: impl Into<String>) -> Self {
+    pub(crate) fn error(
+        reason: ErrorReason,
+        message: impl Into<String>,
+        hint: Option<String>,
+    ) -> Self {
         Self {
-            kind: ErrorKind::Usage,
+            kind: ErrorKind::Generic,
+            reason,
             message: message.into(),
+            hint,
             run: None,
         }
     }
 
-    pub(crate) fn refused(message: impl Into<String>) -> Self {
+    pub(crate) fn usage(message: impl Into<String>) -> Self {
+        Self {
+            kind: ErrorKind::Usage,
+            reason: ErrorReason::InvalidUsage,
+            message: message.into(),
+            hint: None,
+            run: None,
+        }
+    }
+
+    pub(crate) fn refused(
+        reason: ErrorReason,
+        message: impl Into<String>,
+        hint: Option<String>,
+    ) -> Self {
         Self {
             kind: ErrorKind::Refused,
+            reason,
             message: message.into(),
+            hint,
             run: None,
         }
     }
@@ -238,7 +304,22 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
             )?;
         }
         if preview.refused != 0 {
-            return Err(AppError::refused("capture would refuse likely secrets; review the preview and remove them from capture").into());
+            return Err(AppError::refused(
+                ErrorReason::LikelySecret,
+                "capture would refuse likely secrets; review the preview and remove them from capture",
+                Some(
+                    if preview
+                        .entries
+                        .iter()
+                        .any(|entry| entry.action == tree::Action::Refuse && entry.reason == "config_include")
+                    {
+                        "Inspect the winning include in onedp.json or move the file outside the pipeline.".into()
+                    } else {
+                        "Add secret paths to .onedpignore or move them outside the pipeline.".into()
+                    },
+                ),
+            )
+            .into());
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -460,15 +541,25 @@ fn is_broken_pipe(error: &(dyn std::error::Error + 'static)) -> bool {
     error.source().is_some_and(is_broken_pipe)
 }
 
-fn print_json_error(kind: ErrorKind, message: &str, run: Option<&pipeline::RunFailure>) {
+fn print_json_error(
+    kind: ErrorKind,
+    reason: ErrorReason,
+    message: &str,
+    hint: Option<&str>,
+    run: Option<&pipeline::RunFailure>,
+) {
     let mut report = serde_json::json!({
         "schema_version": JSON_SCHEMA_VERSION,
         "error": {
             "code": kind.exit_code(),
             "kind": kind.as_str(),
+            "reason": reason.as_str(),
             "message": message,
         }
     });
+    if let Some(hint) = hint {
+        report["error"]["hint"] = serde_json::json!(hint);
+    }
     if let Some(run) = run {
         report["error"]["run"] = serde_json::json!(run);
         if matches!(run.phase, "after" | "wait") {
@@ -493,7 +584,13 @@ fn main() -> ExitCode {
                     clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
                 )
             {
-                print_json_error(ErrorKind::Usage, error.to_string().trim_end(), None);
+                print_json_error(
+                    ErrorKind::Usage,
+                    ErrorReason::InvalidUsage,
+                    error.to_string().trim_end(),
+                    None,
+                    None,
+                );
                 return ExitCode::from(ErrorKind::Usage.exit_code());
             }
             error.exit();
@@ -508,8 +605,16 @@ fn main() -> ExitCode {
             }
             let app = error.downcast_ref::<AppError>();
             let kind = app.map_or(ErrorKind::Generic, |e| e.kind);
+            let reason = app.map_or(ErrorReason::Error, |e| e.reason);
+            let hint = app.and_then(|e| e.hint.as_deref());
             if json {
-                print_json_error(kind, &error.to_string(), app.and_then(|e| e.run.as_ref()));
+                print_json_error(
+                    kind,
+                    reason,
+                    &error.to_string(),
+                    hint,
+                    app.and_then(|e| e.run.as_ref()),
+                );
             } else {
                 let _ = writeln!(io::stderr(), "onedp: {error}");
             }

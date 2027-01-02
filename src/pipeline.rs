@@ -167,8 +167,12 @@ impl Declaration {
             if value.as_ref().is_some_and(|s| {
                 s.trim().is_empty() || s.len() > limit || s.chars().any(char::is_control)
             }) {
-                return Err(format!(
-                    "run declaration must be nonblank, single-line and at most {limit} bytes"
+                return Err(crate::AppError::error(
+                    crate::ErrorReason::InvalidDeclaration,
+                    format!(
+                        "run declaration must be nonblank, single-line and at most {limit} bytes"
+                    ),
+                    None,
                 )
                 .into());
             }
@@ -203,9 +207,14 @@ pub(crate) struct RunFailure {
 
 impl RunFailure {
     fn error(&self, cause: Box<dyn std::error::Error>) -> crate::AppError {
-        let kind = cause
-            .downcast_ref::<crate::AppError>()
-            .map_or(crate::ErrorKind::Generic, |e| e.kind);
+        let app = cause.downcast_ref::<crate::AppError>();
+        let kind = app.map_or(crate::ErrorKind::Generic, |e| e.kind);
+        let reason = app.map_or(crate::ErrorReason::Error, |e| e.reason);
+        let hint = if self.before.is_none() {
+            app.and_then(|e| e.hint.clone())
+        } else {
+            None
+        };
         let message = match (self.before, self.exit_code) {
             (Some(id), Some(code)) => format!(
                 "before snapshot {id} saved, child exited {code}, after capture failed: {cause}. Inspect live outputs before retrying"
@@ -215,7 +224,9 @@ impl RunFailure {
         };
         crate::AppError {
             kind,
+            reason,
             message,
+            hint,
             run: Some(self.clone()),
         }
     }
@@ -389,7 +400,12 @@ impl Pipeline {
                 .into());
             }
         }
-        Err("no pipeline found. Run onedp init in the pipeline directory".into())
+        Err(crate::AppError::error(
+            crate::ErrorReason::NotInitialized,
+            "no pipeline found. Run onedp init in the pipeline directory",
+            Some("Run onedp init in the pipeline directory.".into()),
+        )
+        .into())
     }
 
     pub(crate) fn preview(cwd: &Path, allow_secret: bool) -> Result<Preview> {
@@ -833,10 +849,13 @@ impl Pipeline {
             .db
             .prepare("SELECT id, parent, created_at, message, run FROM snapshots WHERE id = ?1")?;
         let mut rows = query.query([id])?;
-        snapshot(
-            rows.next()?
-                .ok_or_else(|| format!("unknown snapshot {id}"))?,
-        )
+        snapshot(rows.next()?.ok_or_else(|| {
+            crate::AppError::error(
+                crate::ErrorReason::SnapshotNotFound,
+                format!("unknown snapshot {id}"),
+                Some("Run onedp log to list available snapshot IDs.".into()),
+            )
+        })?)
     }
 
     pub(crate) fn lineage(
@@ -868,8 +887,14 @@ impl Pipeline {
     }
 
     pub(crate) fn require_snapshot(&self, id: Option<i64>) -> Result<i64> {
-        id.or(head(&self.db)?)
-            .ok_or_else(|| "no snapshots yet".into())
+        id.or(head(&self.db)?).ok_or_else(|| {
+            crate::AppError::error(
+                crate::ErrorReason::NoSnapshots,
+                "no snapshots yet",
+                Some("Run onedp snapshot to create the first snapshot.".into()),
+            )
+            .into()
+        })
     }
 
     pub(crate) fn restore(
@@ -883,9 +908,13 @@ impl Pipeline {
         let parent_fd = tree::directory(&parent)?;
         let name = destination.file_name().expect("validated destination");
         if destination.symlink_metadata().is_ok() {
-            return Err(format!(
-                "restore destination already exists: {}",
-                destination.display()
+            return Err(crate::AppError::error(
+                crate::ErrorReason::DestinationExists,
+                format!(
+                    "restore destination already exists: {}",
+                    destination.display()
+                ),
+                Some("Choose a new path with --to <path>.".into()),
             )
             .into());
         }
@@ -894,10 +923,20 @@ impl Pipeline {
         check_snapshot(&self.db, id)?;
         if let Some(path) = path {
             if !tree::valid_path(path) {
-                return Err(format!("invalid snapshot path {path:?}").into());
+                return Err(crate::AppError::error(
+                    crate::ErrorReason::InvalidPath,
+                    format!("invalid snapshot path {path:?}"),
+                    None,
+                )
+                .into());
             }
-            let version = lookup(&self.db, self.merkle, id, path)?
-                .ok_or_else(|| format!("path {path:?} not found in snapshot {id}"))?;
+            let version = lookup(&self.db, self.merkle, id, path)?.ok_or_else(|| {
+                crate::AppError::error(
+                    crate::ErrorReason::FileNotFound,
+                    format!("path {path:?} not found in snapshot {id}"),
+                    Some(format!("Run onedp lineage {id} to list saved paths.")),
+                )
+            })?;
             let stage = tempfile::Builder::new()
                 .prefix(".onedp-restore-")
                 .permissions(fs::Permissions::from_mode(0o700))
@@ -980,7 +1019,12 @@ impl Pipeline {
             .file_name()
             .ok_or("restore needs a new directory name")?;
         if name.to_str().is_some_and(tree::reserved) {
-            return Err("restore destination is reserved".into());
+            return Err(crate::AppError::error(
+                crate::ErrorReason::ReservedPath,
+                "restore destination is reserved",
+                None,
+            )
+            .into());
         }
         let parent = path
             .parent()
@@ -990,7 +1034,15 @@ impl Pipeline {
         check_directory(&parent)?;
         for ancestor in parent.ancestors() {
             if tree::marked(ancestor)? || tree::legacy(ancestor)? {
-                return Err("choose a restore destination outside initialized repositories".into());
+                return Err(crate::AppError::error(
+                    crate::ErrorReason::RestoreInsidePipeline,
+                    "choose a restore destination outside initialized repositories",
+                    Some(
+                        "Choose a destination outside any initialized pipeline with --to <path>."
+                            .into(),
+                    ),
+                )
+                .into());
             }
         }
         let destination = parent.join(name);
@@ -1005,7 +1057,12 @@ fn check_directory(path: &Path) -> Result<()> {
         .filter_map(OsStr::to_str)
         .any(tree::reserved)
     {
-        return Err("pipeline commands cannot run inside .onedp or .git".into());
+        return Err(crate::AppError::error(
+            crate::ErrorReason::ReservedPath,
+            "pipeline commands cannot run inside .onedp or .git",
+            None,
+        )
+        .into());
     }
     Ok(())
 }
@@ -1014,7 +1071,14 @@ fn create_config(root: &Path) -> Result<()> {
     let path = root.join(tree::CONFIG);
     match path.symlink_metadata() {
         Ok(metadata) if metadata.is_file() => return Ok(()),
-        Ok(_) => return Err("onedp.json must be a regular file".into()),
+        Ok(_) => {
+            return Err(crate::AppError::error(
+                crate::ErrorReason::InvalidConfig,
+                "onedp.json must be a regular file",
+                None,
+            )
+            .into())
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
@@ -1082,7 +1146,12 @@ fn check_snapshot(db: &Connection, id: i64) -> Result<()> {
         [id],
         |row| row.get::<_, bool>(0),
     )? {
-        return Err(format!("unknown snapshot {id}").into());
+        return Err(crate::AppError::error(
+            crate::ErrorReason::SnapshotNotFound,
+            format!("unknown snapshot {id}"),
+            Some("Run onedp log to list available snapshot IDs.".into()),
+        )
+        .into());
     }
     Ok(())
 }
@@ -1143,12 +1212,22 @@ fn load_filter(root: &Path, allow_secrets: bool) -> Result<tree::Filter> {
         return Ok(filter);
     }
     if meta.len() > MAX_CONFIG {
-        return Err("onedp.json exceeds 64 KiB".into());
+        return Err(crate::AppError::error(
+            crate::ErrorReason::SizeLimit,
+            "onedp.json exceeds 64 KiB",
+            None,
+        )
+        .into());
     }
     let mut text = Vec::new();
     file.take(MAX_CONFIG + 1).read_to_end(&mut text)?;
     if text.len() as u64 > MAX_CONFIG {
-        return Err("onedp.json exceeds 64 KiB".into());
+        return Err(crate::AppError::error(
+            crate::ErrorReason::SizeLimit,
+            "onedp.json exceeds 64 KiB",
+            None,
+        )
+        .into());
     }
     let config: Config = parse_config(&text)?;
     filter.exclude = config.exclude;
@@ -1159,10 +1238,14 @@ fn load_filter(root: &Path, allow_secrets: bool) -> Result<tree::Filter> {
 fn parse_config(text: &[u8]) -> Result<Config> {
     // Serde diagnostics can quote an unknown key or an invalid field value.
     serde_json::from_slice(text).map_err(|error| {
-        format!(
-            "invalid onedp.json at line {}, column {}",
-            error.line(),
-            error.column()
+        crate::AppError::error(
+            crate::ErrorReason::InvalidConfig,
+            format!(
+                "invalid onedp.json at line {}, column {}",
+                error.line(),
+                error.column()
+            ),
+            None,
         )
         .into()
     })
@@ -1170,18 +1253,39 @@ fn parse_config(text: &[u8]) -> Result<Config> {
 
 fn read_config(db: &Connection, id: i64, packs: Option<&Path>) -> Result<Config> {
     let Version { size, digest, .. } =
-        lookup(db, format(db)? == manifest::FORMAT, id, tree::CONFIG)?
-            .ok_or("onedp.json must be a regular file in the pipeline")?;
+        lookup(db, format(db)? == manifest::FORMAT, id, tree::CONFIG)?.ok_or_else(|| {
+            crate::AppError::error(
+                crate::ErrorReason::InvalidConfig,
+                "onedp.json must be a regular file in the pipeline",
+                None,
+            )
+        })?;
     if size > MAX_CONFIG {
-        return Err("onedp.json exceeds 64 KiB".into());
+        return Err(crate::AppError::error(
+            crate::ErrorReason::SizeLimit,
+            "onedp.json exceeds 64 KiB",
+            None,
+        )
+        .into());
     }
     let mut text = Vec::new();
     pack::Payload::open(db, packs, &digest, size)?.copy_verified(&digest, &mut text)?;
     let config: Config = parse_config(&text)?;
-    if config.command.first().is_none_or(String::is_empty)
-        || config.command.iter().any(|arg| arg.contains('\0'))
-    {
-        return Err("set onedp.json command to an executable followed by its arguments".into());
+    if config.command.first().is_none_or(String::is_empty) {
+        return Err(crate::AppError::error(
+            crate::ErrorReason::MissingCommand,
+            "set onedp.json command to an executable followed by its arguments",
+            Some("Set command in onedp.json to an executable and its arguments.".into()),
+        )
+        .into());
+    }
+    if config.command.iter().any(|arg| arg.contains('\0')) {
+        return Err(crate::AppError::error(
+            crate::ErrorReason::InvalidConfig,
+            "onedp.json command contains an invalid argument",
+            Some("Remove NUL bytes from the command arguments in onedp.json.".into()),
+        )
+        .into());
     }
     Ok(config)
 }
@@ -1225,12 +1329,20 @@ struct TreeBudget {
 impl TreeBudget {
     fn check(&self, path: &str, size: u64) -> Result<u64> {
         if size > MAX_FILE {
-            return Err(
-                format!("{path:?} ({size} bytes) exceeds 256 MiB per-file storage limit").into(),
-            );
+            return Err(crate::AppError::error(
+                crate::ErrorReason::SizeLimit,
+                format!("{path:?} ({size} bytes) exceeds 256 MiB per-file storage limit"),
+                None,
+            )
+            .into());
         }
         if size > MAX_TREE - self.bytes {
-            return Err(format!("{path:?} ({size} bytes) exceeds 1 GiB tree storage limit").into());
+            return Err(crate::AppError::error(
+                crate::ErrorReason::SizeLimit,
+                format!("{path:?} ({size} bytes) exceeds 1 GiB tree storage limit"),
+                None,
+            )
+            .into());
         }
         Ok(MAX_FILE.min(MAX_TREE - self.bytes))
     }

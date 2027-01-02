@@ -64,8 +64,8 @@ impl Matchers {
     fn new(root: &OwnedFd, filter: &Filter) -> Result<Self> {
         Ok(Self {
             git_exclude: load_git_exclude(root)?,
-            config_exclude: build_patterns("", &filter.exclude)?,
-            config_include: build_patterns("", &filter.include)?,
+            config_exclude: build_patterns("", &filter.exclude, true)?,
+            config_include: build_patterns("", &filter.include, true)?,
             gitignore: Vec::new(),
             onedpignore: Vec::new(),
         })
@@ -143,10 +143,19 @@ pub(crate) fn visit(
 ) -> Result<()> {
     scan(root, filter, |entry, opened| {
         if entry.action == Action::Refuse {
-            return Err(crate::AppError::refused(format!(
-                "refusing to snapshot likely secret {:?}; remove it from capture or explicitly pass --allow-secret",
-                entry.path
-            )).into());
+            return Err(crate::AppError::refused(
+                crate::ErrorReason::LikelySecret,
+                format!(
+                    "refusing to snapshot likely secret {:?}; remove it from capture or explicitly pass --allow-secret",
+                    entry.path
+                ),
+                Some(if entry.reason == "config_include" {
+                    "Inspect the winning include in onedp.json or move the file outside the pipeline.".into()
+                } else {
+                    "Run onedp preview to list refused files and exclude them in .onedpignore or move them outside the pipeline.".into()
+                }),
+            )
+            .into());
         }
         if let Some((file, executable)) = opened {
             visit_file(&entry.path, file, executable)?;
@@ -370,6 +379,15 @@ fn load_git_exclude(root: &OwnedFd) -> Result<Option<Gitignore>> {
     load_ignore_file(&info_dir, "exclude", "")
 }
 
+fn ignore_too_large(name: &str) -> Box<dyn std::error::Error> {
+    crate::AppError::error(
+        crate::ErrorReason::SizeLimit,
+        format!("ignore file {name:?} exceeds 1 MiB"),
+        None,
+    )
+    .into()
+}
+
 fn load_ignore_file(dir: &OwnedFd, name: &str, anchor: &str) -> Result<Option<Gitignore>> {
     let fd = match openat(dir, name, REGULAR, Mode::empty()) {
         Ok(fd) => fd,
@@ -381,34 +399,62 @@ fn load_ignore_file(dir: &OwnedFd, name: &str, anchor: &str) -> Result<Option<Gi
         return Ok(None);
     }
     if stat.st_size as u64 > MAX_IGNORE_FILE {
-        return Err(format!("ignore file {name:?} exceeds 1 MiB").into());
+        return Err(ignore_too_large(name));
     }
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     File::from(fd)
         .take(MAX_IGNORE_FILE + 1)
-        .read_to_string(&mut text)?;
-    if text.len() as u64 > MAX_IGNORE_FILE {
-        return Err(format!("ignore file {name:?} exceeds 1 MiB").into());
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_IGNORE_FILE {
+        return Err(ignore_too_large(name));
     }
+    let text = String::from_utf8(bytes).map_err(|_| {
+        crate::AppError::error(
+            crate::ErrorReason::InvalidConfig,
+            "stream did not contain valid UTF-8",
+            None,
+        )
+    })?;
     let lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    build_patterns(anchor, &lines)
+    build_patterns(anchor, &lines, true)
 }
 
-fn build_patterns(anchor: &str, patterns: &[String]) -> Result<Option<Gitignore>> {
+fn build_patterns(
+    anchor: &str,
+    patterns: &[String],
+    from_config: bool,
+) -> Result<Option<Gitignore>> {
     if patterns.is_empty() {
         return Ok(None);
     }
     let mut builder = GitignoreBuilder::new(anchor);
     for line in patterns {
-        builder
-            .add_line(None, line)
-            .map_err(|_| "invalid capture pattern in ignore rules or onedp.json")?;
+        builder.add_line(None, line).map_err(|_| {
+            if from_config {
+                crate::AppError::error(
+                    crate::ErrorReason::InvalidConfig,
+                    "invalid capture pattern in ignore rules or onedp.json",
+                    None,
+                )
+                .into()
+            } else {
+                Box::<dyn std::error::Error>::from(
+                    "invalid capture pattern in ignore rules or onedp.json",
+                )
+            }
+        })?;
     }
-    Ok(Some(
-        builder
-            .build()
-            .map_err(|_| "could not compile capture patterns")?,
-    ))
+    Ok(Some(builder.build().map_err(|_| {
+        if from_config {
+            Box::<dyn std::error::Error>::from(crate::AppError::error(
+                crate::ErrorReason::InvalidConfig,
+                "could not compile capture patterns",
+                None,
+            ))
+        } else {
+            "could not compile capture patterns".into()
+        }
+    })?))
 }
 
 fn verify_open(fd: impl AsFd, observed: &Stat, path: &str) -> Result<Stat> {

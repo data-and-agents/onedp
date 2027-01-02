@@ -2775,3 +2775,281 @@ fn json_reports_before_id_on_launch_failure_without_echoing_command() {
     assert_eq!(error["error"]["run"]["before"], 1);
     assert!(error["error"]["run"]["exit_code"].is_null());
 }
+
+#[test]
+fn json_errors_emit_specific_reasons_and_safe_hints() {
+    let (_scratch, root) = fixture();
+
+    let check =
+        |dir: &Path, args: &[&str], code: i32, kind: &str, reason: &str, want_hint: bool| {
+            let out = invoke(dir, args);
+            assert_eq!(out.status.code(), Some(code), "args={args:?}");
+            if args.first() != Some(&"preview") {
+                assert!(out.stdout.is_empty(), "args={args:?}");
+            }
+            let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(err["schema_version"], 1);
+            assert_eq!(err["error"]["code"], code);
+            assert_eq!(err["error"]["kind"], kind);
+            assert_eq!(err["error"]["reason"], reason, "args={args:?} err={err}");
+            if want_hint {
+                let hint = err["error"]["hint"]
+                    .as_str()
+                    .expect("expected hint for error");
+                assert!(
+                    !hint.contains("--allow-secret"),
+                    "hint must never suggest --allow-secret: {hint}"
+                );
+                assert!(
+                    !hint.contains("onedp run"),
+                    "hint must never suggest rerunning a command: {hint}"
+                );
+            }
+            err
+        };
+
+    check(
+        &root,
+        &["status", "--json"],
+        1,
+        "error",
+        "not_initialized",
+        true,
+    );
+    check(
+        &root,
+        &["--json", "status", "--nope"],
+        2,
+        "usage",
+        "invalid_usage",
+        false,
+    );
+
+    run(&root, &["init", "--no-graph"]);
+    check(
+        &root,
+        &["restore", "--json"],
+        1,
+        "error",
+        "no_snapshots",
+        true,
+    );
+    check(
+        &root,
+        &["run", "--json"],
+        1,
+        "error",
+        "missing_command",
+        true,
+    );
+
+    fs::write(root.join("data.csv"), "id\n1\n").unwrap();
+    run(&root, &["snapshot", "-m", "v1"]);
+
+    check(
+        &root,
+        &["diff", "99", "--json"],
+        1,
+        "error",
+        "snapshot_not_found",
+        true,
+    );
+    check(
+        &root,
+        &["lineage", "99", "--json"],
+        1,
+        "error",
+        "snapshot_not_found",
+        true,
+    );
+
+    let target = root.parent().unwrap().join("missing-file-out");
+    check(
+        &root,
+        &[
+            "restore",
+            "1",
+            "--path",
+            "nope.csv",
+            "--to",
+            target.to_str().unwrap(),
+            "--json",
+        ],
+        1,
+        "error",
+        "file_not_found",
+        true,
+    );
+
+    let existing = root.parent().unwrap().join("already-exists");
+    fs::write(&existing, "occupied").unwrap();
+    check(
+        &root,
+        &["restore", "1", "--to", existing.to_str().unwrap(), "--json"],
+        1,
+        "error",
+        "destination_exists",
+        true,
+    );
+
+    check(
+        &root,
+        &[
+            "restore",
+            "1",
+            "--to",
+            root.join("inside-restore").to_str().unwrap(),
+            "--json",
+        ],
+        1,
+        "error",
+        "restore_inside_pipeline",
+        true,
+    );
+
+    fs::write(root.join(".env"), "API_KEY=secret\n").unwrap();
+    check(
+        &root,
+        &["preview", "--json"],
+        3,
+        "refused",
+        "likely_secret",
+        true,
+    );
+    check(
+        &root,
+        &["snapshot", "--json"],
+        3,
+        "refused",
+        "likely_secret",
+        true,
+    );
+    fs::remove_file(root.join(".env")).unwrap();
+
+    fs::write(root.join("onedp.json"), "{not-json").unwrap();
+    check(
+        &root,
+        &["preview", "--json"],
+        1,
+        "error",
+        "invalid_config",
+        false,
+    );
+}
+
+#[test]
+fn nul_argument_is_invalid_config_and_included_secret_hint_avoids_ignore() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    fs::write(
+        root.join("onedp.json"),
+        "{\"command\":[\"python3\",\"a\\u0000b\"]}\n",
+    )
+    .unwrap();
+    let output = invoke(&root, &["run", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(err["error"]["reason"], "invalid_config");
+    let message = err["error"]["message"].as_str().unwrap();
+    assert!(
+        !message.contains('\0'),
+        "NUL leaked into message: {message:?}"
+    );
+    assert!(!message.contains("a\\u0000b"));
+
+    fs::write(
+        root.join("onedp.json"),
+        "{\"command\":[],\"include\":[\".env\"]}\n",
+    )
+    .unwrap();
+    fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+    fs::write(root.join(".onedpignore"), ".env\n").unwrap();
+    for args in [&["preview", "--json"][..], &["snapshot", "--json"][..]] {
+        let output = invoke(&root, args);
+        assert_eq!(output.status.code(), Some(3), "args={args:?}");
+        let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(err["error"]["reason"], "likely_secret");
+        let hint = err["error"]["hint"].as_str().unwrap();
+        assert!(
+            hint.contains("winning include"),
+            "hint should name the include: {hint}"
+        );
+        assert!(
+            !hint.contains(".onedpignore"),
+            "hint still suggests ignore: {hint}"
+        );
+        assert!(!hint.contains("--allow-secret"));
+    }
+}
+
+#[test]
+fn config_pattern_and_size_errors_have_stable_reasons() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    fs::write(root.join("onedp.json"), "{\"include\":[\"{bad\"]}\n").unwrap();
+    for args in [&["preview", "--json"][..], &["snapshot", "--json"][..]] {
+        let output = invoke(&root, args);
+        assert_eq!(output.status.code(), Some(1), "args={args:?}");
+        let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(
+            err["error"]["reason"], "invalid_config",
+            "args={args:?} err={err}"
+        );
+        assert_eq!(
+            err["error"]["message"],
+            "invalid capture pattern in ignore rules or onedp.json"
+        );
+    }
+
+    let mut big = String::from("{\"command\":[],\"include\":[]}");
+    big.push_str(&" ".repeat(65537 - big.len()));
+    fs::write(root.join("onedp.json"), big).unwrap();
+    for args in [&["preview", "--json"][..], &["snapshot", "--json"][..]] {
+        let output = invoke(&root, args);
+        assert_eq!(output.status.code(), Some(1), "args={args:?}");
+        let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(
+            err["error"]["reason"], "size_limit",
+            "args={args:?} err={err}"
+        );
+        assert_eq!(err["error"]["message"], "onedp.json exceeds 64 KiB");
+    }
+
+    fs::write(root.join("onedp.json"), "{\"command\":[]}\n").unwrap();
+    let big = vec![b'x'; (1 << 20) + 1];
+    for name in [".onedpignore", ".gitignore"] {
+        for (contents, reason, message) in [
+            (
+                b"{bad\n".to_vec(),
+                "invalid_config",
+                "invalid capture pattern in ignore rules or onedp.json".to_owned(),
+            ),
+            (
+                b"a\xff\n".to_vec(),
+                "invalid_config",
+                "stream did not contain valid UTF-8".to_owned(),
+            ),
+            (
+                big.clone(),
+                "size_limit",
+                format!("ignore file {name:?} exceeds 1 MiB"),
+            ),
+        ] {
+            fs::write(root.join(name), contents).unwrap();
+            for args in [&["preview", "--json"][..], &["snapshot", "--json"][..]] {
+                let output = invoke(&root, args);
+                assert_eq!(output.status.code(), Some(1), "name={name} args={args:?}");
+                let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+                assert_eq!(
+                    err["error"]["reason"], reason,
+                    "name={name} args={args:?} err={err}"
+                );
+                assert_eq!(
+                    err["error"]["message"], message,
+                    "name={name} args={args:?}"
+                );
+            }
+        }
+        fs::remove_file(root.join(name)).unwrap();
+    }
+}
