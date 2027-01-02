@@ -47,4 +47,4 @@ Restore with `onedp restore SNAPSHOT --to NEW_DIR`, or one file with `--path REL
 
 Hand off the pipeline path, versions, pinned IDs, command, validation results, graph gaps, and a restore command. Separate what you verified from what you inferred. A portable history backup needs the entire `.onedp` directory and a stopped writer.
 
-`onedp skill install` installs this file to `~/.agents/skills/onedp/SKILL.md`. It is optional and is not in the published 0.4.0 release.
+`onedp skill install` installs this file to `~/.agents/skills/onedp/SKILL.md`. It is optional. It is not in the published 0.3.0 release and needs a source build until a later release includes it.
