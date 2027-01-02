@@ -2879,3 +2879,77 @@ fn run_one_off_command_records_lineage_and_respects_json_boundary() {
     let bad = invoke(&root, &["--json", "run", "--timeout", "0", "--", "true"]);
     assert_eq!(bad.status.code(), Some(2));
 }
+
+#[cfg(unix)]
+#[test]
+fn run_without_timeout_keeps_the_callers_process_group() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    run(
+        &root,
+        &[
+            "run",
+            "--",
+            "sh",
+            "-c",
+            "ps -o pgid= -p $$ | tr -d ' ' > child.pgid; ps -o pgid= -p $PPID | tr -d ' ' > parent.pgid",
+        ],
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("child.pgid")).unwrap(),
+        fs::read_to_string(root.join("parent.pgid")).unwrap()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn timeout_interrupt_stops_the_child_process_group() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_onedp"))
+        .current_dir(&root)
+        .args([
+            "run",
+            "--timeout",
+            "30",
+            "--",
+            "sh",
+            "-c",
+            "sleep 30 & echo $! > grand.pid; echo $$ > child.pid; wait",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = std::time::Instant::now();
+    while !root.join("grand.pid").exists() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let status = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let exit = child.wait().unwrap();
+    assert_eq!(exit.code(), Some(143));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    for name in ["child.pid", "grand.pid"] {
+        let pid = fs::read_to_string(root.join(name)).unwrap();
+        let alive = Command::new("kill")
+            .args(["-0", pid.trim()])
+            .status()
+            .unwrap()
+            .success();
+        assert!(!alive, "{name} {pid} still alive");
+    }
+}
+
+#[test]
+fn timeout_above_one_week_is_a_usage_error() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    let output = invoke(&root, &["run", "--timeout", "604801", "--", "true"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--timeout must be at most"));
+}

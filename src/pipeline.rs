@@ -16,6 +16,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicI32, Ordering},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -718,7 +719,11 @@ impl Pipeline {
         let mut args = command.iter();
         let program = args.next().expect("validated command");
         let mut cmd = Command::new(program);
-        cmd.args(args).current_dir(&self.root).process_group(0);
+        cmd.args(args).current_dir(&self.root);
+        if timeout_secs.is_some() {
+            cmd.process_group(0);
+            install_interrupt_handlers();
+        }
         if child_stdout_to_stderr {
             let stderr = rustix::io::dup(io::stderr()).map_err(|e| progress.error(e.into()))?;
             cmd.stdout(Stdio::from(stderr));
@@ -1221,18 +1226,51 @@ fn validate_command(command: &[String], label: &str) -> Result<()> {
     Ok(())
 }
 
-fn signal_process_group(pgid: u32, signal: i32) {
-    extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
+const MAX_TIMEOUT_SECS: u64 = 7 * 24 * 60 * 60;
+static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn note_interrupt(sig: libc::c_int) {
+    INTERRUPTED.store(sig, Ordering::SeqCst);
+}
+
+fn install_interrupt_handlers() {
+    INTERRUPTED.store(0, Ordering::SeqCst);
+    // SAFETY: the handler only stores an atomic flag.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = note_interrupt as *const () as usize;
+        action.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut action.sa_mask);
+        libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
+        libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
     }
-    if let Ok(pgid) = i32::try_from(pgid) {
-        if pgid > 0 {
-            // SAFETY: POSIX kill with negative pid signals the process group.
-            unsafe {
-                kill(-pgid, signal);
-            }
+}
+
+fn signal_process_group(pgid: u32, signal: rustix::process::Signal) {
+    if let Some(pid) = i32::try_from(pgid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    {
+        let _ = rustix::process::kill_process_group(pid, signal);
+    }
+}
+
+fn stop_process_group(child: &mut std::process::Child, pgid: u32) -> Result<()> {
+    signal_process_group(pgid, rustix::process::Signal::TERM);
+    let grace_end = Instant::now() + Duration::from_millis(500);
+    let mut reaped = false;
+    while Instant::now() < grace_end {
+        if child.try_wait()?.is_some() {
+            reaped = true;
+            break;
         }
+        thread::sleep(Duration::from_millis(25));
     }
+    signal_process_group(pgid, rustix::process::Signal::KILL);
+    if !reaped {
+        let _ = child.wait();
+    }
+    Ok(())
 }
 
 fn wait_with_timeout(
@@ -1240,8 +1278,6 @@ fn wait_with_timeout(
     pgid: u32,
     timeout_secs: Option<u64>,
 ) -> Result<(i32, bool)> {
-    const SIGTERM: i32 = 15;
-    const SIGKILL: i32 = 9;
     const TIMEOUT_EXIT_CODE: i32 = 124;
     let Some(secs) = timeout_secs else {
         let status = child.wait()?;
@@ -1251,8 +1287,18 @@ fn wait_with_timeout(
             .unwrap_or(1);
         return Ok((exit_code, false));
     };
-    let deadline = Instant::now() + Duration::from_secs(secs);
+    if secs > MAX_TIMEOUT_SECS {
+        return Err(format!("--timeout must be at most {MAX_TIMEOUT_SECS} seconds").into());
+    }
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(secs))
+        .ok_or("--timeout is too large")?;
     loop {
+        let interrupted = INTERRUPTED.load(Ordering::SeqCst);
+        if interrupted != 0 {
+            stop_process_group(child, pgid)?;
+            return Ok((128 + interrupted, false));
+        }
         if let Some(status) = child.try_wait()? {
             let exit_code = status
                 .code()
@@ -1261,20 +1307,7 @@ fn wait_with_timeout(
             return Ok((exit_code, false));
         }
         if Instant::now() >= deadline {
-            signal_process_group(pgid, SIGTERM);
-            let grace_end = Instant::now() + Duration::from_millis(500);
-            let mut reaped = false;
-            while Instant::now() < grace_end {
-                if child.try_wait()?.is_some() {
-                    reaped = true;
-                    break;
-                }
-                thread::sleep(Duration::from_millis(25));
-            }
-            signal_process_group(pgid, SIGKILL);
-            if !reaped {
-                let _ = child.wait();
-            }
+            stop_process_group(child, pgid)?;
             return Ok((TIMEOUT_EXIT_CODE, true));
         }
         thread::sleep(Duration::from_millis(25));

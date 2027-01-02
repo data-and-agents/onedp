@@ -382,6 +382,9 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
             if timeout == Some(0) {
                 return Err(AppError::usage("--timeout must be at least 1 second").into());
             }
+            if timeout.is_some_and(|secs| secs > 7 * 24 * 60 * 60) {
+                return Err(AppError::usage("--timeout must be at most 604800 seconds").into());
+            }
             let override_command = (!command.is_empty()).then_some(command);
             let outcome =
                 pipeline.run(json, allow_secret, declaration, timeout, override_command)?;

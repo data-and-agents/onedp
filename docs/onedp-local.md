@@ -89,7 +89,7 @@ again and enforces limits on actual bytes. A preview never authorizes a save.
 
 ## Automation and recovery
 
-Pass `onedp run --timeout SECONDS` to terminate a hung child process group, still capture the after snapshot, and exit with code `124` (`timed_out: true` in `--json` and lineage). Pass `onedp run -- CMD ARGS` to run a one-off stage command without editing `onedp.json`.
+`--timeout` accepts 1 to 604800 seconds and puts the child in its own process group. If `onedp` receives SIGINT or SIGTERM while waiting, it stops that group, still saves the after snapshot, and exits with 128 plus the signal. Without `--timeout`, the child stays in the caller process group. Pass `onedp run --timeout SECONDS` to terminate a hung child process group, still capture the after snapshot, and exit with code `124` (`timed_out: true` in `--json` and lineage). Pass `onedp run -- CMD ARGS` to run a one-off stage command without editing `onedp.json`.
 
 For schema 1 commands accept additional fields. Parse one complete JSON
 value from stdout. `snapshot` and `run` add `graph_warnings`, an array of saved
