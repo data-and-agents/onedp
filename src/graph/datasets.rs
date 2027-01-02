@@ -164,6 +164,28 @@ fn compare_metrics(before: &Value, after: &Value) -> Vec<Value> {
     }).collect()
 }
 
+fn mark_stale_metrics(pipeline: &Pipeline, before: i64, observation: &mut Value) -> Result<()> {
+    for metric in observation["metrics"].as_array_mut().into_iter().flatten() {
+        let Some((path, digest)) = metric["path"]
+            .as_str()
+            .zip(metric["version"]["digest"].as_str())
+        else {
+            continue;
+        };
+        if metric["coverage"] == "complete"
+            && pipeline
+                .saved_version(before, path)?
+                .is_some_and(|prior| prior.digest == digest)
+        {
+            metric["saved_value"] = metric["value"].take();
+            metric["coverage"] = json!("unknown");
+            metric["freshness"] = json!("stale");
+            metric["unknown_reason"] = json!("unchanged_after_failed_data_change");
+        }
+    }
+    Ok(())
+}
+
 fn inspected(
     pipeline: &Pipeline,
     db: &Connection,
@@ -177,12 +199,16 @@ fn inspected(
     let producer_link = match producer["kind"].as_str() {
         Some("dbt") => {
             let graph = load(pipeline, db, snapshot, Scope::Interop)?;
-            let target = graph.interoperability.as_ref().and_then(|interop| {
-                interop.dbt_resource(
-                    producer["manifest"].as_str()?,
-                    producer["unique_id"].as_str()?,
-                )
-            });
+            let target = match (
+                graph.interoperability.as_ref(),
+                producer["manifest"].as_str(),
+                producer["unique_id"].as_str(),
+            ) {
+                (Some(interop), Some(manifest), Some(resource)) => {
+                    interop.scoped_dbt_resource(pipeline, snapshot, manifest, resource)?
+                }
+                _ => None,
+            };
             json!({"relation": "declared_producer", "from": id, "to": target,
                 "source": producer, "status": if target.is_some() { "observed" } else { "unresolved" }})
         }
@@ -205,10 +231,18 @@ fn inspected(
                 (Some(a), Some(b)) if a == b => "unchanged",
                 _ => "changed",
             };
-            json!({"relation": "recorded_execution_observation", "dataset_version": value["version"],
+            let execution = json!({"relation": "recorded_execution_observation", "dataset_version": value["version"],
                 "path": path, "before_snapshot": run.before, "after_snapshot": snapshot,
                 "before_version": before, "after_version": after, "file_change": change,
-                "exit_code": run.exit_code})
+                "exit_code": run.exit_code});
+            if run.exit_code != 0
+                && change == "changed"
+                && value["content"]["source"]["kind"] == "file"
+                && value["observation"]["metadata_path"].is_null()
+            {
+                mark_stale_metrics(pipeline, run.before, &mut value["observation"])?;
+            }
+            execution
         }
         _ => Value::Null,
     };

@@ -12,7 +12,7 @@ const MAX_PARTITIONS: usize = 4096;
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Sources {
+struct Sources {
     schema_version: u32,
     #[serde(default)]
     files: Vec<File>,
@@ -181,7 +181,7 @@ fn pointer(path: &str) -> bool {
 }
 
 impl Sources {
-    pub(super) fn valid(&self) -> bool {
+    fn valid(&self) -> bool {
         self.schema_version == 1
             && self.files.len() <= 100
             && self.metadata.len() <= 16
@@ -332,8 +332,20 @@ pub(super) fn index(pipeline: &Pipeline, db: &Connection, snapshot: i64) -> Resu
     let Some(config) = config.filter(Config::valid) else {
         return Ok(());
     };
-    let Some(sources) = config.dataset_sources else {
+    let Some(section) = config.dataset_sources else {
         return Ok(());
+    };
+    if section["schema_version"]
+        .as_u64()
+        .is_some_and(|version| version != 1)
+    {
+        return datasets::source_status(db, snapshot, CONFIG, "unsupported");
+    }
+    let sources = serde_json::from_value::<Sources>(section)
+        .ok()
+        .filter(Sources::valid);
+    let Some(sources) = sources else {
+        return datasets::source_status(db, snapshot, CONFIG, "invalid");
     };
 
     let mut remaining = MAX_TOTAL;
@@ -408,6 +420,14 @@ pub(super) fn index(pipeline: &Pipeline, db: &Connection, snapshot: i64) -> Resu
             })
             .transpose()?;
         let exact = version.is_some();
+        let mut key = serde_json::to_value(&file.key)?;
+        if let Some((schema, declaration)) = schema.as_ref().zip(file.key.as_ref()) {
+            let missing = schema.missing_csv_key_fields(&declaration.fields);
+            if !missing.is_empty() {
+                key["status"] = json!("invalid");
+                key["missing_fields"] = json!(missing);
+            }
+        }
         let mut metrics = Vec::new();
         for metric in &file.metrics {
             let status = if metric_budget >= 256 << 10 {
@@ -431,7 +451,7 @@ pub(super) fn index(pipeline: &Pipeline, db: &Connection, snapshot: i64) -> Resu
             exact,
             json!({
                 "coverage": if exact { "complete" } else { "unknown" }, "version_exact": exact,
-                "schema": schema, "key": file.key, "metrics": metrics, "producer": file.producer,
+                "schema": schema, "key": key, "metrics": metrics, "producer": file.producer,
             }),
         )?;
     }
