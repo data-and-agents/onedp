@@ -93,7 +93,7 @@ Use `onedp show SNAPSHOT PATH` to print verified UTF-8 text from catalog formats
 
 ## Automation and recovery
 
-`status`, `preview`, and `diff` default to 100 entries (`truncated`, `total` / `total_entries`, and `next_after` in `--json`). Pass `--limit N`, `--after PATH`, or `--all` to page or fetch every entry. `status.clean` and `preview` counts always reflect the full tree, and refused secrets are never hidden.
+`status`, `preview`, and `diff` return every entry by default, matching earlier schema-1 output. Pass `--limit N` to cap a response. `--after PATH` starts after that logical path, and a truncated `--json` response includes `next_after`. `--all` is accepted and also returns every remaining entry. `status.clean` and `preview` counts always reflect the full tree. A limited preview still includes refused files, and keeps UTF-8 path order.
 
 JSON error envelopes on stderr include a stable `error.reason` string (such as `snapshot_not_found`, `not_initialized`, `file_not_found`, `destination_exists`, or `likely_secret`) and, when a safe next step exists, an optional `error.hint`.
 

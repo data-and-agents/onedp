@@ -233,6 +233,10 @@ pub(crate) struct RunFailure {
     pub before: Option<i64>,
     pub exit_code: Option<i32>,
     pub graph_warnings: Vec<i64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub timed_out: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
 }
 
 impl RunFailure {
@@ -728,6 +732,8 @@ impl Pipeline {
             before: None,
             exit_code: None,
             graph_warnings: Vec::new(),
+            timed_out: false,
+            timeout_secs: None,
         };
         let declared = declaration.checked().map_err(|e| progress.error(e))?;
         if let Some(ref cmd) = override_command {
@@ -784,6 +790,8 @@ impl Pipeline {
         };
         progress.phase = "after";
         progress.exit_code = Some(exit_code);
+        progress.timed_out = timed_out;
+        progress.timeout_secs = timed_out.then_some(timeout_secs).flatten();
         let (after, ()) = self
             .capture(&message, Some(&evidence), allow_secret, |_, _, _| Ok(()))
             .map_err(|e| progress.error(e))?;
@@ -1000,10 +1008,14 @@ impl Pipeline {
                     "path {path:?} ({} bytes) exceeds text limit of {max_bytes} bytes",
                     version.size
                 ),
-                Some(format!(
-                    "Pass --max-bytes {} (up to {HARD_TEXT_MAX_BYTES}) or use onedp restore.",
-                    version.size.min(HARD_TEXT_MAX_BYTES)
-                )),
+                Some(if version.size > HARD_TEXT_MAX_BYTES {
+                    "Restore the file to a fresh path outside the pipeline.".into()
+                } else {
+                    format!(
+                        "Pass --max-bytes {} (up to {HARD_TEXT_MAX_BYTES}) or use onedp restore.",
+                        version.size.min(HARD_TEXT_MAX_BYTES)
+                    )
+                }),
             )
             .into());
         }
@@ -1015,22 +1027,9 @@ impl Pipeline {
     }
 
     fn read_working_text(&self, path: &str, max_bytes: u64) -> Result<Option<SavedText>> {
-        let full = self.root.join(path);
-        let meta = match fs::symlink_metadata(&full) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err.into()),
-        };
-        if !meta.is_file() {
+        let Some(file) = tree::open_working_file(&self.root, path)? else {
             return Ok(None);
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(
-                rustix::fs::OFlags::NOFOLLOW.bits() as i32
-                    | rustix::fs::OFlags::NONBLOCK.bits() as i32,
-            )
-            .open(&full)?;
+        };
         let fmeta = file.metadata()?;
         if !fmeta.is_file() {
             return Ok(None);
@@ -1039,10 +1038,14 @@ impl Pipeline {
             return Err(crate::AppError::error(
                 crate::ErrorReason::FileTooLarge,
                 format!("path {path:?} ({} bytes) exceeds text limit of {max_bytes} bytes", fmeta.len()),
-                Some(format!(
-                    "Pass --max-bytes {} (up to {HARD_TEXT_MAX_BYTES}) or inspect the file directly.",
-                    fmeta.len().min(HARD_TEXT_MAX_BYTES)
-                )),
+                Some(if fmeta.len() > HARD_TEXT_MAX_BYTES {
+                    "Restore the file to a fresh path outside the pipeline.".into()
+                } else {
+                    format!(
+                        "Pass --max-bytes {} (up to {HARD_TEXT_MAX_BYTES}) or inspect the file directly.",
+                        fmeta.len().min(HARD_TEXT_MAX_BYTES)
+                    )
+                }),
             )
             .into());
         }
@@ -1524,17 +1527,39 @@ fn read_config(db: &Connection, id: i64, packs: Option<&Path>) -> Result<Config>
     let mut text = Vec::new();
     pack::Payload::open(db, packs, &digest, size)?.copy_verified(&digest, &mut text)?;
     let config: Config = parse_config(&text)?;
-    validate_command(&config.command, "onedp.json command")?;
+    if config.command.first().is_none_or(String::is_empty) {
+        return Err(crate::AppError::error(
+            crate::ErrorReason::MissingCommand,
+            "set onedp.json command to an executable followed by its arguments",
+            Some("Set command in onedp.json to an executable and its arguments.".into()),
+        )
+        .into());
+    }
+    if config.command.iter().any(|arg| arg.contains('\0')) {
+        return Err(crate::AppError::error(
+            crate::ErrorReason::InvalidConfig,
+            "onedp.json command contains an invalid argument",
+            Some("Remove NUL bytes from the command arguments in onedp.json.".into()),
+        )
+        .into());
+    }
     Ok(config)
 }
 
 fn validate_command(command: &[String], label: &str) -> Result<()> {
-    if command.first().is_none_or(String::is_empty) || command.iter().any(|arg| arg.contains('\0'))
-    {
+    if command.first().is_none_or(String::is_empty) {
         return Err(crate::AppError::error(
             crate::ErrorReason::MissingCommand,
             format!("set {label} to an executable followed by its arguments"),
             Some("Set command in onedp.json to an executable and its arguments.".into()),
+        )
+        .into());
+    }
+    if command.iter().any(|arg| arg.contains('\0')) {
+        return Err(crate::AppError::error(
+            crate::ErrorReason::InvalidConfig,
+            format!("{label} contains an invalid argument"),
+            Some("Remove NUL bytes from the command arguments.".into()),
         )
         .into());
     }

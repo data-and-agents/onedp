@@ -3080,20 +3080,54 @@ fn output_caps_truncate_with_totals_and_never_hide_refusals() {
     }
     fs::write(root.join("z_service_account.json"), "{}").unwrap();
 
-    // Preview defaults to 100 entries, reports full totals, and NEVER hides the refused secret.
-    let prev_out = invoke(&root, &["preview", "--json"]);
+    // Preview defaults to the full schema-1 listing. --limit is opt-in and never hides refusals.
+    let prev_default = invoke(&root, &["preview", "--json"]);
+    assert_eq!(prev_default.status.code(), Some(3));
+    let prev_default: Value = serde_json::from_slice(&prev_default.stdout).unwrap();
+    assert_eq!(prev_default["truncated"], false);
+    assert_eq!(
+        prev_default["entries"].as_array().unwrap().len() as u64,
+        prev_default["total_entries"].as_u64().unwrap()
+    );
+
+    let prev_out = invoke(&root, &["preview", "--limit", "100", "--json"]);
     assert_eq!(prev_out.status.code(), Some(3));
     let prev: Value = serde_json::from_slice(&prev_out.stdout).unwrap();
     assert_eq!(prev["truncated"], true);
     assert_eq!(prev["refused"], 1);
     assert!(prev["total_entries"].as_u64().unwrap() >= 116);
     let entries = prev["entries"].as_array().unwrap();
-    assert_eq!(entries.len(), 100);
+    assert!(entries.len() >= 100);
     assert!(
         entries
             .iter()
             .any(|e| e["path"] == "z_service_account.json" && e["action"] == "refuse"),
         "refused secret must not be hidden by preview cap"
+    );
+    let next_after = prev["next_after"].as_str().unwrap().to_owned();
+    let page2 = invoke(
+        &root,
+        &[
+            "preview",
+            "--limit",
+            "100",
+            "--after",
+            &next_after,
+            "--json",
+        ],
+    );
+    assert_eq!(page2.status.code(), Some(3));
+    let page2: Value = serde_json::from_slice(&page2.stdout).unwrap();
+    let page2_entries = page2["entries"].as_array().unwrap();
+    assert!(!page2_entries.is_empty());
+    assert!(page2_entries
+        .iter()
+        .all(|e| e["path"].as_str().unwrap() > next_after.as_str()));
+    assert!(
+        page2_entries
+            .iter()
+            .any(|e| e["path"] == "z_service_account.json" && e["action"] == "refuse"),
+        "second preview page must still include the refused secret"
     );
 
     // Preview --all returns every entry.
@@ -3108,16 +3142,24 @@ fn output_caps_truncate_with_totals_and_never_hide_refusals() {
 
     fs::remove_file(root.join("z_service_account.json")).unwrap();
 
-    // Status defaults to 100, reports clean=false and full total=115, and supports paging.
-    let st: Value = serde_json::from_str(&run(&root, &["status", "--json"])).unwrap();
+    // Status defaults to the full change list. --limit opts into the cap.
+    let st_default: Value = serde_json::from_str(&run(&root, &["status", "--json"])).unwrap();
+    assert_eq!(st_default["truncated"], false);
+    assert_eq!(st_default["changes"].as_array().unwrap().len(), 115);
+
+    let st: Value =
+        serde_json::from_str(&run(&root, &["status", "--limit", "100", "--json"])).unwrap();
     assert_eq!(st["clean"], false);
     assert_eq!(st["total"], 115);
     assert_eq!(st["truncated"], true);
     assert_eq!(st["changes"].as_array().unwrap().len(), 100);
     let next_after = st["next_after"].as_str().unwrap().to_owned();
 
-    let st2: Value =
-        serde_json::from_str(&run(&root, &["status", "--after", &next_after, "--json"])).unwrap();
+    let st2: Value = serde_json::from_str(&run(
+        &root,
+        &["status", "--limit", "100", "--after", &next_after, "--json"],
+    ))
+    .unwrap();
     assert_eq!(st2["clean"], false);
     assert_eq!(st2["total"], 115);
     assert_eq!(st2["truncated"], false);
@@ -3137,8 +3179,14 @@ fn output_caps_truncate_with_totals_and_never_hide_refusals() {
 
     run(&root, &["snapshot", "-m", "v2"]);
 
-    // Diff defaults to 100 with total=115, truncated=true, and supports --all.
-    let d: Value = serde_json::from_str(&run(&root, &["diff", "1", "2", "--json"])).unwrap();
+    // Diff defaults to every change. --limit opts into the cap.
+    let d_default: Value =
+        serde_json::from_str(&run(&root, &["diff", "1", "2", "--json"])).unwrap();
+    assert_eq!(d_default["truncated"], false);
+    assert_eq!(d_default["changes"].as_array().unwrap().len(), 115);
+
+    let d: Value =
+        serde_json::from_str(&run(&root, &["diff", "1", "2", "--limit", "100", "--json"])).unwrap();
     assert_eq!(d["total"], 115);
     assert_eq!(d["truncated"], true);
     assert_eq!(d["changes"].as_array().unwrap().len(), 100);
@@ -3391,4 +3439,175 @@ fn timeout_above_one_week_is_a_usage_error() {
     let output = invoke(&root, &["run", "--timeout", "604801", "--", "true"]);
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("--timeout must be at most"));
+}
+#[test]
+fn nul_argument_is_invalid_config_and_included_secret_hint_avoids_ignore() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    fs::write(
+        root.join("onedp.json"),
+        "{\"command\":[\"python3\",\"a\\u0000b\"]}\n",
+    )
+    .unwrap();
+    let output = invoke(&root, &["run", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(err["error"]["reason"], "invalid_config");
+    let message = err["error"]["message"].as_str().unwrap();
+    assert!(
+        !message.contains('\0'),
+        "NUL leaked into message: {message:?}"
+    );
+    assert!(!message.contains("a\\u0000b"));
+
+    fs::write(
+        root.join("onedp.json"),
+        "{\"command\":[],\"include\":[\".env\"]}\n",
+    )
+    .unwrap();
+    fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+    fs::write(root.join(".onedpignore"), ".env\n").unwrap();
+    for args in [&["preview", "--json"][..], &["snapshot", "--json"][..]] {
+        let output = invoke(&root, args);
+        assert_eq!(output.status.code(), Some(3), "args={args:?}");
+        let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(err["error"]["reason"], "likely_secret");
+        let hint = err["error"]["hint"].as_str().unwrap();
+        assert!(
+            hint.contains("winning include"),
+            "hint should name the include: {hint}"
+        );
+        assert!(
+            !hint.contains(".onedpignore"),
+            "hint still suggests ignore: {hint}"
+        );
+        assert!(!hint.contains("--allow-secret"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn working_text_does_not_follow_parent_symlinks_or_nested_pipelines() {
+    let (scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    fs::write(root.join("note.txt"), "inside\n").unwrap();
+    run(&root, &["snapshot", "-m", "base"]);
+
+    let outside = scratch.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("note.txt"), "OUTSIDE-SECRET-TEXT\n").unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("linkdir")).unwrap();
+    let escaped = invoke(&root, &["diff", "--text", "--path", "linkdir/note.txt"]);
+    assert!(!escaped.status.success());
+    assert!(!String::from_utf8_lossy(&escaped.stdout).contains("OUTSIDE-SECRET-TEXT"));
+
+    let nested = root.join("nested");
+    fs::create_dir(&nested).unwrap();
+    run(&nested, &["init", "--no-graph"]);
+    fs::write(nested.join("inner.txt"), "parent-copy\n").unwrap();
+    let nested_diff = invoke(&root, &["diff", "--text", "--path", "nested/inner.txt"]);
+    assert!(!nested_diff.status.success());
+    assert!(!String::from_utf8_lossy(&nested_diff.stdout).contains("parent-copy"));
+
+    fs::write(root.join("note.txt"), "inside changed\n").unwrap();
+    let ok = invoke(&root, &["diff", "--text", "--path", "note.txt"]);
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(String::from_utf8_lossy(&ok.stdout).contains("+inside changed"));
+}
+
+#[test]
+fn text_above_hard_limit_hints_external_restore_only() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    fs::write(root.join("big.txt"), "x".repeat(1024 * 1024 + 10)).unwrap();
+    run(&root, &["snapshot", "-m", "big"]);
+    let output = invoke(&root, &["show", "1", "big.txt", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+    let hint = err["error"]["hint"].as_str().unwrap();
+    assert_eq!(
+        hint,
+        "Restore the file to a fresh path outside the pipeline."
+    );
+    assert!(!hint.contains("--max-bytes"));
+}
+
+#[test]
+fn timeout_survives_failed_after_capture_and_differs_from_exit_124() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    fs::write(
+        root.join("hang.py"),
+        "open('.env', 'w').close()\nimport time\ntime.sleep(30)\n",
+    )
+    .unwrap();
+    let timed = invoke(
+        &root,
+        &[
+            "--json",
+            "run",
+            "--timeout",
+            "1",
+            "--",
+            "python3",
+            "hang.py",
+        ],
+    );
+    assert_eq!(timed.status.code(), Some(3));
+    let err: Value = serde_json::from_slice(&timed.stderr).unwrap();
+    assert_eq!(err["error"]["code"], 3);
+    assert_eq!(err["error"]["run"]["phase"], "after");
+    assert_eq!(err["error"]["run"]["exit_code"], 124);
+    assert_eq!(err["error"]["run"]["timed_out"], true);
+    assert_eq!(err["error"]["run"]["timeout_secs"], 1);
+    assert!(err["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Inspect live outputs before retrying"));
+
+    fs::remove_file(root.join(".env")).unwrap();
+    fs::write(root.join("exit124.py"), "import sys\nsys.exit(124)\n").unwrap();
+    let plain = invoke(
+        &root,
+        &[
+            "--json",
+            "run",
+            "--timeout",
+            "5",
+            "--",
+            "python3",
+            "exit124.py",
+        ],
+    );
+    assert_eq!(plain.status.code(), Some(124));
+    let ok: Value = serde_json::from_slice(&plain.stdout).unwrap();
+    assert_eq!(ok["exit_code"], 124);
+    assert_eq!(ok["timed_out"], false);
+
+    fs::write(
+        root.join("exit124.py"),
+        "open('.env', 'w').close()\nimport sys\nsys.exit(124)\n",
+    )
+    .unwrap();
+    let failed = invoke(
+        &root,
+        &[
+            "--json",
+            "run",
+            "--timeout",
+            "5",
+            "--",
+            "python3",
+            "exit124.py",
+        ],
+    );
+    assert_eq!(failed.status.code(), Some(3));
+    let err: Value = serde_json::from_slice(&failed.stderr).unwrap();
+    assert_eq!(err["error"]["run"]["exit_code"], 124);
+    assert_ne!(err["error"]["run"]["timed_out"], true);
+    assert!(err["error"]["run"].get("timeout_secs").is_none());
 }
