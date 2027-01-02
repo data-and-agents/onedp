@@ -3214,3 +3214,99 @@ fn show_escapes_terminal_controls_only_on_a_tty() {
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("\\u{1b}"));
 }
+
+#[test]
+fn nul_argument_is_invalid_config_and_included_secret_hint_avoids_ignore() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    fs::write(
+        root.join("onedp.json"),
+        "{\"command\":[\"python3\",\"a\\u0000b\"]}\n",
+    )
+    .unwrap();
+    let output = invoke(&root, &["run", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(err["error"]["reason"], "invalid_config");
+    let message = err["error"]["message"].as_str().unwrap();
+    assert!(
+        !message.contains('\0'),
+        "NUL leaked into message: {message:?}"
+    );
+    assert!(!message.contains("a\\u0000b"));
+
+    fs::write(
+        root.join("onedp.json"),
+        "{\"command\":[],\"include\":[\".env\"]}\n",
+    )
+    .unwrap();
+    fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+    fs::write(root.join(".onedpignore"), ".env\n").unwrap();
+    for args in [&["preview", "--json"][..], &["snapshot", "--json"][..]] {
+        let output = invoke(&root, args);
+        assert_eq!(output.status.code(), Some(3), "args={args:?}");
+        let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(err["error"]["reason"], "likely_secret");
+        let hint = err["error"]["hint"].as_str().unwrap();
+        assert!(
+            hint.contains("winning include"),
+            "hint should name the include: {hint}"
+        );
+        assert!(
+            !hint.contains(".onedpignore"),
+            "hint still suggests ignore: {hint}"
+        );
+        assert!(!hint.contains("--allow-secret"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn working_text_does_not_follow_parent_symlinks_or_nested_pipelines() {
+    let (scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    fs::write(root.join("note.txt"), "inside\n").unwrap();
+    run(&root, &["snapshot", "-m", "base"]);
+
+    let outside = scratch.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("note.txt"), "OUTSIDE-SECRET-TEXT\n").unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("linkdir")).unwrap();
+    let escaped = invoke(&root, &["diff", "--text", "--path", "linkdir/note.txt"]);
+    assert!(!escaped.status.success());
+    assert!(!String::from_utf8_lossy(&escaped.stdout).contains("OUTSIDE-SECRET-TEXT"));
+
+    let nested = root.join("nested");
+    fs::create_dir(&nested).unwrap();
+    run(&nested, &["init", "--no-graph"]);
+    fs::write(nested.join("inner.txt"), "parent-copy\n").unwrap();
+    let nested_diff = invoke(&root, &["diff", "--text", "--path", "nested/inner.txt"]);
+    assert!(!nested_diff.status.success());
+    assert!(!String::from_utf8_lossy(&nested_diff.stdout).contains("parent-copy"));
+
+    fs::write(root.join("note.txt"), "inside changed\n").unwrap();
+    let ok = invoke(&root, &["diff", "--text", "--path", "note.txt"]);
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(String::from_utf8_lossy(&ok.stdout).contains("+inside changed"));
+}
+
+#[test]
+fn text_above_hard_limit_hints_external_restore_only() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    fs::write(root.join("big.txt"), "x".repeat(1024 * 1024 + 10)).unwrap();
+    run(&root, &["snapshot", "-m", "big"]);
+    let output = invoke(&root, &["show", "1", "big.txt", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+    let hint = err["error"]["hint"].as_str().unwrap();
+    assert_eq!(
+        hint,
+        "Restore the file to a fresh path outside the pipeline."
+    );
+    assert!(!hint.contains("--max-bytes"));
+}
