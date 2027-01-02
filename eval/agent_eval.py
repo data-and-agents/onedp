@@ -19,12 +19,19 @@ def run_cmd(cmd, cwd, env=None, check=True):
     return subprocess.run(cmd, cwd=cwd, env=env, text=True, capture_output=True, check=check)
 
 
+
+def checker_dir(eval_root: Path) -> Path:
+    return eval_root.parent / f"{eval_root.name}.checker"
+
+
 def setup_tasks(eval_root: Path, onedp_bin: Path, repo_root: Path):
     env = os.environ.copy()
     env["PATH"] = f"{onedp_bin.parent}:{env.get('PATH', '')}"
     if eval_root.exists():
-        shutil.rmtree(eval_root)
-    eval_root.mkdir(parents=True)
+        if any(eval_root.iterdir()):
+            raise SystemExit(f"refusing to use nonempty evaluation directory: {eval_root}")
+    else:
+        eval_root.mkdir(parents=True)
     tasks = []
 
     t1 = eval_root / "task1_finance_row_drop"
@@ -42,6 +49,9 @@ def setup_tasks(eval_root: Path, onedp_bin: Path, repo_root: Path):
         p1,
         env,
     )
+    checker = checker_dir(eval_root)
+    checker.mkdir(parents=True, exist_ok=True)
+    (checker / "bad_features.csv").write_bytes((p1 / "features.csv").read_bytes())
     tasks.append({
         "id": "finance-row-drop",
         "workdir": str(p1),
@@ -123,6 +133,8 @@ def check_tasks(eval_root: Path, onedp_bin: Path):
     try:
         ans = json.loads((t1 / "answer.json").read_text())
         restored = (t1 / "restored_features.csv").read_bytes()
+        live = (t1 / "pipeline" / "features.csv").read_bytes()
+        bad = (checker_dir(eval_root) / "bad_features.csv").read_bytes()
         baseline = subprocess.run(
             ["onedp", "show", "2", "features.csv", "--max-bytes", "1048576"],
             cwd=t1 / "pipeline",
@@ -134,6 +146,7 @@ def check_tasks(eval_root: Path, onedp_bin: Path):
             ans.get("baseline_snapshot") == 2
             and ans.get("bad_snapshot") == 4
             and restored == baseline
+            and live == bad
             and any(k in str(ans.get("cause", "")).lower() for k in ("drop", "missing", "credit", "filter"))
         )
         results["finance-row-drop"] = {"pass": ok, "details": ans}
