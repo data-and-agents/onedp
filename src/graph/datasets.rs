@@ -13,6 +13,9 @@ const SCHEMA: &str = "
         snapshot INTEGER NOT NULL, path TEXT NOT NULL, status TEXT NOT NULL,
         PRIMARY KEY(snapshot,path)
     ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS dataset_partition_v1_parts(
+        part INTEGER PRIMARY KEY, reuse_key TEXT NOT NULL UNIQUE, evidence TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS dataset_graph_v1_versions(
         version TEXT PRIMARY KEY, content TEXT NOT NULL
     ) WITHOUT ROWID;
@@ -60,19 +63,61 @@ pub(super) fn finish(db: &Connection, snapshot: i64) -> Result<()> {
     Ok(())
 }
 
+fn partition_key(id: &str, source: &Value, snapshot: i64, part: &Value) -> Result<String> {
+    let scope = (part["strength"] != "exact").then_some(snapshot);
+    Ok(coco::digest(&serde_json::to_vec(&(
+        "dataset-part/v1",
+        id,
+        source,
+        scope,
+        part,
+    ))?))
+}
+
+fn version_id(id: &str, snapshot: i64, exact: bool, content: &Value) -> Result<String> {
+    let scope = (!exact).then_some(snapshot);
+    Ok(coco::digest(&serde_json::to_vec(&(id, scope, content))?))
+}
+
 pub(super) fn put(
     db: &Connection,
     snapshot: i64,
     id: &str,
-    content: Value,
+    mut content: Value,
     exact: bool,
     observation: Value,
 ) -> Result<()> {
     let version = version_id(id, snapshot, exact, &content)?;
+    if let Some(parts) = content
+        .as_object_mut()
+        .and_then(|obj| obj.remove("partitions"))
+    {
+        let mut manifest = Vec::new();
+        let mut lookup = db.prepare_cached(
+            "SELECT part FROM dataset_partition_v1_parts WHERE reuse_key=?1 AND evidence=?2",
+        )?;
+        let mut save = db.prepare_cached(
+            "INSERT INTO dataset_partition_v1_parts(reuse_key,evidence) VALUES (?1,?2)
+             ON CONFLICT(reuse_key) DO UPDATE SET evidence=excluded.evidence RETURNING part",
+        )?;
+        for part in parts.as_array().ok_or("invalid partition manifest")? {
+            let key = partition_key(id, &content["source"], snapshot, part)?;
+            let evidence = part.to_string();
+            let values = params![key, evidence];
+            let reference = match lookup
+                .query_row(values, |row| row.get::<_, i64>(0))
+                .optional()?
+            {
+                Some(reference) => reference,
+                None => save.query_row(values, |row| row.get(0))?,
+            };
+            manifest.push(reference);
+        }
+        content["part_manifest_v1"] = json!(manifest);
+    }
     db.execute(
         "INSERT INTO dataset_graph_v1_versions VALUES (?1,?2)
-         ON CONFLICT(version) DO UPDATE SET content=excluded.content
-         WHERE content<>excluded.content",
+         ON CONFLICT(version) DO UPDATE SET content=excluded.content WHERE content<>excluded.content",
         params![version, content.to_string()],
     )?;
     db.execute(
@@ -121,22 +166,64 @@ fn indexed(db: &Connection, snapshot: i64) -> Result<()> {
     )
 }
 
-type Entry = (String, String, String, String);
+type Entry = (String, String, Option<String>, String);
 
-fn version_id(id: &str, snapshot: i64, exact: bool, content: &Value) -> Result<String> {
-    let scope = (!exact).then_some(snapshot);
-    Ok(coco::digest(&serde_json::to_vec(&(id, scope, content))?))
+fn hydrate(db: &Connection, id: &str, snapshot: i64, content: &mut Value) -> Result<()> {
+    let Some(manifest) = content
+        .as_object_mut()
+        .and_then(|obj| obj.remove("part_manifest_v1"))
+    else {
+        return Ok(());
+    };
+    if content.get("partitions").is_some() {
+        return Err("conflicting stored partition representations".into());
+    }
+    let mut lookup = db.prepare_cached(
+        "SELECT reuse_key,evidence FROM dataset_partition_v1_parts WHERE part=?1",
+    )?;
+    let mut partitions = Vec::new();
+    for reference in manifest
+        .as_array()
+        .ok_or("invalid stored partition manifest")?
+    {
+        let (key, evidence): (String, String) = lookup.query_row(
+            [reference
+                .as_i64()
+                .ok_or("invalid stored partition reference")?],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let evidence: Value = serde_json::from_str(&evidence)?;
+        if key != partition_key(id, &content["source"], snapshot, &evidence)? {
+            return Err("partition evidence does not match its scoped key".into());
+        }
+        partitions.push(evidence);
+    }
+    content["partitions"] = Value::Array(partitions);
+    Ok(())
 }
 
-fn value(snapshot: i64, (id, version, content, observation): Entry) -> Result<Value> {
-    let content: Value = serde_json::from_str(&content)?;
+fn value(
+    db: &Connection,
+    snapshot: i64,
+    (id, version, content, observation): Entry,
+) -> Result<Value> {
+    let mut content: Value =
+        serde_json::from_str(content.as_deref().ok_or("missing stored version")?)?;
     let observation: Value = serde_json::from_str(&observation)?;
-    let exact = observation["version_exact"] == true;
-    if version_id(&id, snapshot, exact, &content)? != version {
-        return Err(format!("dataset version content does not match its ID; run onedp graph index {snapshot} --rebuild").into());
+    hydrate(db, &id, snapshot, &mut content)?;
+    if version_id(
+        &id,
+        snapshot,
+        observation["version_exact"] == true,
+        &content,
+    )? != version
+    {
+        return Err("dataset version content does not match its ID".into());
     }
     Ok(json!({
-        "id": id, "version": version, "content": content, "observation": observation,
+        "id": id, "version": version,
+        "content": content,
+        "observation": observation,
     }))
 }
 
@@ -147,13 +234,57 @@ fn entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
 fn get(db: &Connection, snapshot: i64, id: &str) -> Result<Option<Value>> {
     db.query_row(
         "SELECT s.id,s.version,v.content,s.observation FROM dataset_graph_v1_stamps s
-         JOIN dataset_graph_v1_versions v USING(version) WHERE s.snapshot=?1 AND s.id=?2",
+         LEFT JOIN dataset_graph_v1_versions v USING(version) WHERE s.snapshot=?1 AND s.id=?2",
         params![snapshot, id],
         entry,
     )
-    .optional()?
-    .map(|item| value(snapshot, item))
-    .transpose()
+    .optional()
+    .map_err(Into::into)
+    .and_then(|row| row.map(|item| value(db, snapshot, item)).transpose())
+    .map_err(|error| format!("dataset evidence incomplete for {id} at snapshot {snapshot}: {error}; run onedp graph index {snapshot} --rebuild").into())
+}
+
+fn compare_partitions(before: &Value, after: &Value) -> Option<Value> {
+    let old = before["content"]["partitions"].as_array()?;
+    let new = after["content"]["partitions"].as_array()?;
+    if before["content"]["source"] != after["content"]["source"] {
+        return Some(json!({"status": "different_source"}));
+    }
+    let complete_before = before["observation"]["coverage"] == "complete";
+    let complete_after = after["observation"]["coverage"] == "complete";
+    let mut changes = Vec::new();
+    let (mut left, mut right) = (old.iter().peekable(), new.iter().peekable());
+    while left.peek().is_some() || right.peek().is_some() {
+        let old_id = left.peek().and_then(|p| p["id"].as_str());
+        let new_id = right.peek().and_then(|p| p["id"].as_str());
+        let (id, status) = match (old_id, new_id) {
+            (Some(id), Some(other)) if id == other => {
+                let (a, b) = (left.next()?, right.next()?);
+                let status = if a["strength"] != "exact" || b["strength"] != "exact" {
+                    "unknown"
+                } else if a["token"] == b["token"] {
+                    "unchanged"
+                } else {
+                    "changed"
+                };
+                (id, status)
+            }
+            (Some(id), other) if other.is_none_or(|b| id < b) => {
+                left.next();
+                (id, if complete_after { "removed" } else { "unknown" })
+            }
+            (_, Some(id)) => {
+                right.next();
+                (id, if complete_before { "added" } else { "unknown" })
+            }
+            _ => return None,
+        };
+        changes.push(json!({"id":id, "status":status}));
+    }
+    Some(
+        json!({"status":"compared", "complete_inventory": complete_before && complete_after,
+            "row_comparison": "unavailable", "incremental_metric": null, "items": changes}),
+    )
 }
 
 fn compare_metrics(before: &Value, after: &Value) -> Vec<Value> {
@@ -228,9 +359,10 @@ fn inspected(
     };
     let observation = &value["observation"];
     let path = observation["metadata_path"].as_str().or_else(|| {
-        (value["content"]["source"]["kind"] == "file")
-            .then(|| value["content"]["source"]["locator"].as_str())
-            .flatten()
+        (value["content"]["source"]["kind"] == "file"
+            && value["content"].get("file_version").is_some())
+        .then(|| value["content"]["source"]["locator"].as_str())
+        .flatten()
     });
     let execution = match (path, pipeline.record(snapshot)?.run) {
         (Some(path), Some(run)) => {
@@ -289,6 +421,7 @@ pub(super) fn query(
             .zip(current.as_ref())
             .map(|(before, after)| compare_metrics(before, after));
         return Ok(json!({
+            "partition_comparison": baseline.as_ref().zip(current.as_ref()).and_then(|(a,b)| compare_partitions(a,b)),
             "metric_comparisons": metrics,
             "snapshot": snapshot, "from": from, "current": current,
             "baseline": baseline, "same_exact_version": same_version,

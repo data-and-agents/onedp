@@ -2968,6 +2968,493 @@ fn partial_inventory_cannot_establish_equality_or_deletion() {
     assert_eq!(result["items"], serde_json::json!([]));
 }
 
+#[test]
+fn partition_rebuild_restores_verified_manifests_and_reuses_valid_evidence() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--graph"]);
+    fs::write(
+        root.join("onedp-graph.json"),
+        r#"{"dataset_sources":{"schema_version":1,"metadata":["meta.json"]}}"#,
+    )
+    .unwrap();
+    for metadata in [
+        include_str!("fixtures/dataset-metadata/complete.json"),
+        include_str!("fixtures/dataset-metadata/one-changed-partition.json"),
+    ] {
+        fs::write(root.join("meta.json"), metadata).unwrap();
+        run(&root, &["snapshot"]);
+    }
+    let args = [
+        "datasets",
+        "2",
+        "--from",
+        "1",
+        "--id",
+        "dataset:demo:orders",
+    ];
+    let expected = graph(&root, &args);
+    let version = expected["current"]["version"].as_str().unwrap();
+    let path = root.join(".onedp/graph.sqlite3");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let current = || -> Value {
+        let content: String = db
+            .query_row(
+                "SELECT content FROM dataset_graph_v1_versions WHERE version=?1",
+                [version],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&content).unwrap()
+    };
+    let manifest = current();
+    let changed = manifest["part_manifest_v1"][0].as_i64().unwrap();
+    let shared = manifest["part_manifest_v1"][1].as_i64().unwrap();
+    // Every repair below must leave the valid changed part physically untouched.
+    db.execute_batch(&format!("CREATE TRIGGER protect_valid_part BEFORE UPDATE ON dataset_partition_v1_parts WHEN OLD.part={changed} BEGIN SELECT RAISE(ABORT,'valid evidence rewritten'); END")).unwrap();
+    let repair = || {
+        let result = invoke(
+            &root,
+            &[
+                "graph",
+                "datasets",
+                "2",
+                "--from",
+                "1",
+                "--id",
+                "dataset:demo:orders",
+            ],
+        );
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("dataset evidence incomplete"));
+        graph(&root, &["index", "2", "--rebuild"]);
+        assert_eq!(graph(&root, &args), expected);
+    };
+
+    // Both references are individually valid, but their order changes the version.
+    let mut reordered = manifest.clone();
+    reordered["part_manifest_v1"]
+        .as_array_mut()
+        .unwrap()
+        .reverse();
+    db.execute(
+        "UPDATE dataset_graph_v1_versions SET content=?1 WHERE version=?2",
+        rusqlite::params![reordered.to_string(), version],
+    )
+    .unwrap();
+    repair();
+    assert_eq!(current(), manifest);
+
+    db.execute("UPDATE dataset_partition_v1_parts SET evidence=json_set(evidence,'$.token','wrong') WHERE part=?1", [shared]).unwrap();
+    repair();
+    assert_eq!(current(), manifest);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM dataset_partition_v1_parts", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+
+    db.execute(
+        "DELETE FROM dataset_graph_v1_versions WHERE version=?1",
+        [version],
+    )
+    .unwrap();
+    repair();
+    assert_eq!(current(), manifest);
+    // Losing a private part changes the physical references, never the public version.
+    db.execute(
+        "DELETE FROM dataset_partition_v1_parts WHERE part=?1",
+        [changed],
+    )
+    .unwrap();
+    repair();
+    drop(db);
+    fs::remove_file(&path).unwrap();
+    for id in ["2", "1"] {
+        graph(&root, &["index", id]);
+    }
+    assert_eq!(graph(&root, &args), expected);
+}
+
+#[test]
+fn incomplete_partition_repair_requires_saved_metadata() {
+    let (scratch, root) = fixture();
+    run(&root, &["init", "--graph"]);
+    fs::write(
+        root.join("onedp-graph.json"),
+        r#"{"dataset_sources":{"schema_version":1,"metadata":["meta.data"]}}"#,
+    )
+    .unwrap();
+    run(&root, &["snapshot"]);
+    fs::write(
+        root.join("meta.data"),
+        include_str!("fixtures/dataset-metadata/complete.json"),
+    )
+    .unwrap();
+    run(&root, &["snapshot"]);
+    let args = ["datasets", "2", "--id", "dataset:demo:orders"];
+    let expected = graph(&root, &args);
+    let db = rusqlite::Connection::open(root.join(".onedp/graph.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE dataset_graph_v1_versions SET content='{}' WHERE version=?1",
+        [expected["current"]["version"].as_str().unwrap()],
+    )
+    .unwrap();
+    let history = rusqlite::Connection::open(root.join(".onedp/history.sqlite3")).unwrap();
+    let pack: String = history
+        .query_row(
+            "SELECT pack FROM objects WHERE size=?1",
+            [include_bytes!("fixtures/dataset-metadata/complete.json").len() as i64],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let file = root.join(".onedp/packs").join(pack);
+    let held = scratch.path().join("held");
+    fs::rename(&file, &held).unwrap();
+    fail(
+        &root,
+        &["graph", "index", "2", "--rebuild"],
+        "dataset evidence incomplete",
+    );
+    fail(
+        &root,
+        &["graph", "datasets", "2", "--id", "dataset:demo:orders"],
+        "dataset evidence incomplete",
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM dataset_graph_v1_stamps WHERE snapshot=2",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    fs::rename(&held, &file).unwrap();
+    graph(&root, &["index", "2", "--rebuild"]);
+    assert_eq!(graph(&root, &args), expected);
+}
+
+#[test]
+fn partition_manifests_share_parts_and_rebuild_from_saved_objects() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--graph"]);
+    let declare = |parts: &[(&str, &str)]| {
+        let parts: Vec<_> = parts
+            .iter()
+            .map(|(id, path)| serde_json::json!({ "id": id, "path": path }))
+            .collect();
+        fs::write(
+            root.join("onedp-graph.json"),
+            serde_json::json!({
+                "dataset_sources":{"schema_version":1,"partitioned_files":[
+                    {"namespace":"demo","name":"orders","locator":"orders","partitions":parts}]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    let compare = |snap: &str, from: &str| {
+        graph(
+            &root,
+            &[
+                "datasets",
+                snap,
+                "--from",
+                from,
+                "--id",
+                "dataset:demo:orders",
+            ],
+        )
+    };
+    let sidecar = root.join(".onedp/graph.sqlite3");
+    let part_count = || {
+        rusqlite::Connection::open(&sidecar)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM dataset_partition_v1_parts",
+                [],
+                |row| row.get::<_, u32>(0),
+            )
+            .unwrap()
+    };
+
+    declare(&[("a", "first"), ("b", "second")]);
+    fs::write(root.join("first"), "old").unwrap();
+    fs::write(root.join("second"), "fixed").unwrap();
+    run(&root, &["snapshot"]);
+    fs::rename(root.join("first"), root.join("renamed")).unwrap();
+    declare(&[("b", "second"), ("a", "renamed")]);
+    run(&root, &["snapshot"]);
+    assert_eq!(compare("2", "1")["same_exact_version"], true);
+    assert_eq!(part_count(), 2);
+
+    declare(&[("c", "new"), ("a", "renamed"), ("b", "second")]);
+    fs::write(root.join("renamed"), "changed").unwrap();
+    fs::write(root.join("new"), "appended").unwrap();
+    run(&root, &["snapshot"]);
+    let edited = compare("3", "2");
+    assert_eq!(
+        edited["partition_comparison"]["items"],
+        serde_json::json!([
+            {"id":"a","status":"changed"},{"id":"b","status":"unchanged"},{"id":"c","status":"added"}
+        ])
+    );
+    assert_eq!(part_count(), 4);
+    graph(&root, &["index", "3", "--rebuild"]);
+    assert_eq!(part_count(), 4);
+
+    fs::remove_file(root.join("second")).unwrap();
+    run(&root, &["snapshot"]);
+    let partial = compare("4", "3");
+    assert_eq!(
+        partial["current"]["observation"]["missing_partitions"],
+        serde_json::json!(["b"])
+    );
+    assert_eq!(
+        partial["partition_comparison"]["items"][1]["status"],
+        "unknown"
+    );
+    assert!(partial["same_exact_version"].is_null());
+    declare(&[("a", "renamed"), ("c", "new")]);
+    run(&root, &["snapshot"]);
+    let removed = compare("5", "3");
+    assert_eq!(
+        removed["partition_comparison"]["items"][1]["status"],
+        "removed"
+    );
+
+    fs::remove_file(&sidecar).unwrap();
+    for snap in ["5", "4", "3", "2", "1"] {
+        graph(&root, &["index", snap]);
+    }
+    assert_eq!(compare("3", "2"), edited);
+    assert_eq!(compare("4", "3"), partial);
+    assert_eq!(compare("5", "3"), removed);
+    assert_eq!(part_count(), 4);
+}
+
+#[test]
+fn partition_publication_recovers_after_writer_is_killed_with_reader_open() {
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+    let (_scratch, root) = fixture();
+    run(&root, &["init"]);
+    fs::write(
+        root.join("onedp-graph.json"),
+        r#"{"dataset_sources":{"schema_version":1,"metadata":["inventory.json"]}}"#,
+    )
+    .unwrap();
+    for fixture in [
+        include_str!("fixtures/dataset-metadata/complete.json"),
+        include_str!("fixtures/dataset-metadata/one-changed-partition.json"),
+    ] {
+        fs::write(root.join("inventory.json"), fixture).unwrap();
+        run(&root, &["snapshot"]);
+    }
+    graph(&root, &["index", "1"]);
+    let db = rusqlite::Connection::open(root.join(".onedp/graph.sqlite3")).unwrap();
+    let counts = || {
+        db.query_row("SELECT (SELECT count(*) FROM dataset_partition_v1_parts),count(*) FROM dataset_graph_v1_snapshots",[],|r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?))).unwrap()
+    };
+    db.execute_batch("BEGIN").unwrap();
+    assert_eq!(counts(), (2, 1));
+    let mut writer = Command::new(env!("CARGO_BIN_EXE_onedp"))
+        .current_dir(&root)
+        .args(["graph", "index", "2"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    // The rollback journal appears once the writer has modified pages. Our
+    // active read transaction prevents its commit while we interrupt it.
+    let journal = root.join(".onedp/graph.sqlite3-journal");
+    let start = Instant::now();
+    while !journal.metadata().is_ok_and(|file| file.len() > 512) {
+        assert!(writer.try_wait().unwrap().is_none());
+        assert!(start.elapsed() < Duration::from_secs(8));
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(counts(), (2, 1));
+    writer.kill().unwrap();
+    writer.wait().unwrap();
+    db.execute_batch("COMMIT").unwrap();
+    drop(db);
+    let reopened = rusqlite::Connection::open(root.join(".onedp/graph.sqlite3")).unwrap();
+    assert_eq!(
+        reopened
+            .query_row("SELECT count(*) FROM dataset_graph_v1_snapshots", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        reopened
+            .query_row("SELECT count(*) FROM dataset_partition_v1_parts", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    drop(reopened);
+    let recovery = graph(&root, &["index", "2"]);
+    assert_eq!(recovery["snapshot"], 2);
+    let delta = graph(
+        &root,
+        &[
+            "datasets",
+            "2",
+            "--from",
+            "1",
+            "--id",
+            "dataset:demo:orders",
+        ],
+    );
+    assert_eq!(
+        delta["partition_comparison"]["items"][0]["status"],
+        "changed"
+    );
+    let db = rusqlite::Connection::open(root.join(".onedp/graph.sqlite3")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM dataset_partition_v1_parts", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+}
+
+#[test]
+fn cursor_gap_and_reused_opaque_tokens_leave_partition_comparison_unknown() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--graph"]);
+    fs::write(
+        root.join("onedp-graph.json"),
+        r#"{"dataset_sources":{"schema_version":1,"metadata":["inventory.json"]}}"#,
+    )
+    .unwrap();
+    let mut inventory: Value =
+        serde_json::from_str(include_str!("fixtures/dataset-metadata/complete.json")).unwrap();
+    let write = |data: &Value| {
+        fs::write(root.join("inventory.json"), data.to_string()).unwrap();
+        run(&root, &["snapshot"]);
+    };
+    write(&inventory);
+    inventory["datasets"][0]["coverage"] = "partial".into();
+    inventory["datasets"][0]["partitions"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    inventory["datasets"][0]["partitions"][0]["strength"] = "opaque".into();
+    write(&inventory);
+    write(&inventory);
+    let compare = |snap: &str, from: &str| {
+        graph(
+            &root,
+            &[
+                "datasets",
+                snap,
+                "--from",
+                from,
+                "--id",
+                "dataset:demo:orders",
+            ],
+        )
+    };
+    let result = compare("2", "1");
+    assert_eq!(
+        result["partition_comparison"]["items"],
+        serde_json::json!([
+            {"id":"2027-01","status":"unknown"},{"id":"2027-02","status":"unknown"}
+        ])
+    );
+    let repeated = compare("3", "2");
+    assert_ne!(
+        repeated["current"]["version"],
+        repeated["baseline"]["version"]
+    );
+    assert_eq!(
+        repeated["partition_comparison"]["items"][0]["status"],
+        "unknown"
+    );
+    inventory["datasets"][0]["source"]["locator"] = "new_scope".into();
+    write(&inventory);
+    assert_eq!(
+        compare("4", "3")["partition_comparison"]["status"],
+        "different_source"
+    );
+}
+
+#[test]
+fn partition_inventory_caps_and_inline_versions_remain_readable() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--graph"]);
+    fs::write(
+        root.join("onedp-graph.json"),
+        r#"{"dataset_sources":{"schema_version":1,"metadata":["meta.json"]}}"#,
+    )
+    .unwrap();
+    let mut inventory: Value =
+        serde_json::from_str(include_str!("fixtures/dataset-metadata/complete.json")).unwrap();
+    let parts: Vec<_> = (0..4096)
+        .map(|i| serde_json::json!({"id":format!("{i:04}"),"token":"v1","strength":"exact"}))
+        .collect();
+    inventory["datasets"][0]["partitions"] = parts.into();
+    let save = |value: &Value| {
+        fs::write(root.join("meta.json"), value.to_string()).unwrap();
+        run(&root, &["snapshot"]);
+    };
+    save(&inventory);
+    let details = graph(&root, &["datasets", "1", "--id", "dataset:demo:orders"]);
+    let content = &details["current"]["content"];
+    assert_eq!(content["partitions"].as_array().unwrap().len(), 4096);
+    // Replace this manifest with its G3 inline encoding, preserving the
+    // existing version and observation exactly as a pre-upgrade store would.
+    let db = rusqlite::Connection::open(root.join(".onedp/graph.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE dataset_graph_v1_versions SET content=?1 WHERE version=?2",
+        rusqlite::params![
+            content.to_string(),
+            details["current"]["version"].as_str().unwrap()
+        ],
+    )
+    .unwrap();
+    drop(db);
+    assert_eq!(
+        graph(&root, &["datasets", "1", "--id", "dataset:demo:orders"]),
+        details
+    );
+    let parts = inventory["datasets"][0]["partitions"]
+        .as_array_mut()
+        .unwrap();
+    parts.push(serde_json::json!({"id":"beyond","token":"v1","strength":"exact"}));
+    save(&inventory);
+    let rejected = graph(&root, &["datasets", "2"]);
+    assert_eq!(rejected["sources"][0]["status"], "invalid");
+    assert!(rejected["items"].as_array().unwrap().is_empty());
+    inventory["datasets"][0]["partitions"] = serde_json::json!([]);
+    save(&inventory);
+    let diff = graph(
+        &root,
+        &[
+            "datasets",
+            "3",
+            "--from",
+            "1",
+            "--id",
+            "dataset:demo:orders",
+        ],
+    );
+    let items = diff["partition_comparison"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4096);
+    assert!(items.iter().all(|item| item["status"] == "removed"));
+    assert_eq!(
+        diff["partition_comparison"]["row_comparison"],
+        "unavailable"
+    );
+    assert!(diff["partition_comparison"]["incremental_metric"].is_null());
+}
+
 fn qa_dataset_config(root: &Path, options: Value) {
     let mut file = serde_json::json!({"namespace":"demo","name":"orders","path":"orders.csv"});
     file.as_object_mut()

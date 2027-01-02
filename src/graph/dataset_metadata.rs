@@ -17,7 +17,25 @@ struct Sources {
     #[serde(default)]
     files: Vec<File>,
     #[serde(default)]
+    partitioned_files: Vec<LocalInventory>,
+    #[serde(default)]
     metadata: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalInventory {
+    namespace: String,
+    name: String,
+    locator: String,
+    partitions: Vec<LocalPartition>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalPartition {
+    id: String,
+    path: String,
 }
 
 #[derive(Deserialize)]
@@ -184,6 +202,19 @@ impl Sources {
     fn valid(&self) -> bool {
         self.schema_version == 1
             && self.files.len() <= 100
+            && self.partitioned_files.len() <= 100
+            && self.partitioned_files.iter().all(|inventory| {
+                identifier(&inventory.namespace)
+                    && identifier(&inventory.name)
+                    && valid_evidence_path(&inventory.locator)
+                    && inventory.partitions.len() <= MAX_PARTITIONS
+                    && distinct(inventory.partitions.iter().map(|part| part.id.as_str()))
+                    && distinct(inventory.partitions.iter().map(|part| part.path.as_str()))
+                    && inventory
+                        .partitions
+                        .iter()
+                        .all(|part| valid_evidence_path(&part.path))
+            })
             && self.metadata.len() <= 16
             && distinct(self.metadata.iter().map(String::as_str))
             && self.metadata.iter().all(|path| valid_evidence_path(path))
@@ -270,7 +301,8 @@ fn artifact(
         return Ok(("limit_exceeded", None));
     }
     *remaining -= version.size;
-    let Some(json) = unique_json::parse(&pipeline.evidence_bytes(&version)?) else {
+    let bytes = pipeline.evidence_bytes(&version).map_err(|error| format!("dataset evidence incomplete: cannot read saved metadata {path} for snapshot {snapshot}: {error}"))?;
+    let Some(json) = unique_json::parse(&bytes) else {
         return Ok(("invalid", None));
     };
     if json
@@ -354,6 +386,11 @@ pub(super) fn index(pipeline: &Pipeline, db: &Connection, snapshot: i64) -> Resu
     for file in &sources.files {
         *counts.entry(id(&file.namespace, &file.name)).or_insert(0) += 1;
     }
+    for inventory in &sources.partitioned_files {
+        *counts
+            .entry(id(&inventory.namespace, &inventory.name))
+            .or_insert(0) += 1;
+    }
     for path in &sources.metadata {
         let (status, artifact) = artifact(pipeline, snapshot, path, &mut remaining)?;
         datasets::source_status(db, snapshot, path, status)?;
@@ -401,6 +438,50 @@ pub(super) fn index(pipeline: &Pipeline, db: &Connection, snapshot: i64) -> Resu
         if ambiguous {
             datasets::source_status(db, snapshot, path, "ambiguous")?;
         }
+    }
+    for mut inventory in sources.partitioned_files {
+        let id = id(&inventory.namespace, &inventory.name);
+        if counts[&id] != 1 {
+            datasets::source_status(db, snapshot, &id, "ambiguous")?;
+            continue;
+        }
+        inventory
+            .partitions
+            .sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        let root = pipeline.manifest_root(snapshot)?;
+        let mut lookup = root.as_deref().map(|root| pipeline.manifest_lookup(root));
+        let mut parts = Vec::new();
+        let mut missing = Vec::new();
+        for part in inventory.partitions {
+            let digest = match &mut lookup {
+                Some(lookup) => lookup.get(&part.path)?.map(|v| v.digest.clone()),
+                None => pipeline
+                    .saved_version(snapshot, &part.path)?
+                    .map(|v| v.digest),
+            };
+            if let Some(token) = digest {
+                parts.push(Partition {
+                    id: part.id,
+                    token,
+                    strength: Strength::Exact,
+                });
+            } else {
+                missing.push(part.id);
+            }
+        }
+        parts.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        missing.sort_unstable();
+        let exact = missing.is_empty();
+        datasets::put(
+            db,
+            snapshot,
+            &id,
+            json!({"namespace": inventory.namespace, "name": inventory.name,
+                "source":{"kind":"file","locator": inventory.locator}, "partitions":parts}),
+            exact,
+            json!({"coverage": if exact { "complete" } else { "partial" },
+                "version_exact":exact, "declaration_path":CONFIG, "missing_partitions":missing}),
+        )?;
     }
     let mut metric_budget = 32 << 20;
     for file in sources.files {
