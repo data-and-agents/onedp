@@ -3612,3 +3612,82 @@ fn timeout_survives_failed_after_capture_and_differs_from_exit_124() {
     assert_ne!(err["error"]["run"]["timed_out"], true);
     assert!(err["error"]["run"].get("timeout_secs").is_none());
 }
+
+#[test]
+fn preview_hint_uses_full_tree_and_zero_limit_is_usage() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+    fs::write(root.join("data.csv"), "id\n1\n").unwrap();
+    fs::write(
+        root.join("onedp.json"),
+        "{\"command\":[],\"include\":[\".env\"]}\n",
+    )
+    .unwrap();
+
+    let paged = invoke(
+        &root,
+        &["preview", "--after", "data.csv", "--limit", "1", "--json"],
+    );
+    assert_eq!(paged.status.code(), Some(3));
+    let err: Value = serde_json::from_slice(&paged.stderr).unwrap();
+    let hint = err["error"]["hint"].as_str().unwrap();
+    assert!(hint.contains("winning include"), "hint={hint}");
+    assert!(!hint.contains(".onedpignore"), "hint={hint}");
+
+    for args in [
+        &["preview", "--limit", "0", "--json"][..],
+        &["status", "--limit", "0", "--json"][..],
+        &["diff", "--limit", "0", "--json"][..],
+        &["lineage", "--limit", "0", "--json"][..],
+    ] {
+        let output = invoke(&root, args);
+        assert_eq!(output.status.code(), Some(2), "args={args:?}");
+        let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(err["error"]["reason"], "invalid_usage");
+        assert!(err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--limit must be at least 1"));
+    }
+}
+#[test]
+fn config_pattern_and_size_errors_have_stable_reasons() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    fs::write(root.join("onedp.json"), "{\"include\":[\"{bad\"]}\n").unwrap();
+    for args in [&["preview", "--json"][..], &["snapshot", "--json"][..]] {
+        let output = invoke(&root, args);
+        assert_eq!(output.status.code(), Some(1), "args={args:?}");
+        let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(
+            err["error"]["reason"], "invalid_config",
+            "args={args:?} err={err}"
+        );
+        assert_eq!(
+            err["error"]["message"],
+            "invalid capture pattern in ignore rules or onedp.json"
+        );
+    }
+
+    let mut big = String::from("{\"command\":[],\"include\":[]}");
+    big.push_str(&" ".repeat(65537 - big.len()));
+    fs::write(root.join("onedp.json"), big).unwrap();
+    for args in [&["preview", "--json"][..], &["snapshot", "--json"][..]] {
+        let output = invoke(&root, args);
+        assert_eq!(output.status.code(), Some(1), "args={args:?}");
+        let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(
+            err["error"]["reason"], "size_limit",
+            "args={args:?} err={err}"
+        );
+        assert_eq!(err["error"]["message"], "onedp.json exceeds 64 KiB");
+    }
+
+    fs::write(root.join("onedp.json"), "{\"command\":[]}\n").unwrap();
+    fs::write(root.join(".onedpignore"), "{bad\n").unwrap();
+    let output = invoke(&root, &["preview", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(err["error"]["reason"], "error");
+}
