@@ -137,3 +137,25 @@ Use `--after ID` to continue a truncated list. A dataset may appear with
 unknown coverage when its file is missing. Imported observations identify
 their saved artifact. The [metadata format](onedp-dataset-metadata.md)
 describes key, schema, metric, and partition coverage.
+
+Dataset inspection resolves an explicit dbt producer against resources from
+the saved manifest. An unresolved declaration retains its source. The
+recorded execution link identifies the run's before and after snapshots,
+exit code, and observed version of the dataset file or metadata artifact.
+A run can leave an unchanged or missing file. These links describe saved
+observations and do not attribute writes or causation to the command.
+
+Declare file metrics with a name, unit, definition, saved path and JSON
+pointer. The graph compares numerical values only when both observations
+have complete metric coverage and matching names, units and definitions.
+
+An unsupported or invalid `dataset_sources` section is reported in the
+dataset source list. A valid COCO configuration in the same file still
+applies. A declared CSV key that names absent columns in a known header
+has `status: invalid` and lists the missing fields.
+
+A dbt producer resolves only when the saved manifest project name matches
+the package component of the declared unique ID. If a failed run changed
+the saved dataset and left a metric file's contents unchanged, inspection
+retains the number as `saved_value`, marks its freshness stale and leaves
+the comparison delta null.

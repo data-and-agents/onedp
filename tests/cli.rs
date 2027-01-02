@@ -2870,3 +2870,266 @@ fn versioned_datasets_pin_file_and_external_evidence() {
         external
     );
 }
+
+#[test]
+fn dataset_producer_execution_and_metric_are_distinct_evidence() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--graph"]);
+    fs::write(root.join("manifest.json"), DBT_MANIFEST).unwrap();
+    fs::write(
+        root.join("onedp.json"),
+        r#"{"command":["sh","-c","cp input.csv orders.csv; cp total.json metrics.json"]}"#,
+    )
+    .unwrap();
+    fs::write(root.join("onedp-graph.json"), r#"{
+      "dataset_sources":{"schema_version":1,"files":[{
+        "namespace":"demo","name":"orders","path":"orders.csv",
+        "producer":{"kind":"dbt","manifest":"manifest.json","unique_id":"model.retail.daily_orders"},
+        "metrics":[{"name":"total","unit":"items","definition":"sum.v1","path":"metrics.json","pointer":"/total"}]
+      }]}
+    }"#).unwrap();
+    fs::write(root.join("input.csv"), "id,total\n1,4\n").unwrap();
+    fs::write(root.join("total.json"), r#"{"total":4}"#).unwrap();
+    run(&root, &["run"]);
+    fs::write(root.join("input.csv"), "id,total\n1,7\n").unwrap();
+    fs::write(root.join("total.json"), r#"{"total":7}"#).unwrap();
+    run(&root, &["run"]);
+    let result = graph(
+        &root,
+        &[
+            "datasets",
+            "4",
+            "--id",
+            "dataset:demo:orders",
+            "--from",
+            "2",
+        ],
+    );
+    assert_eq!(
+        result["current"]["producer_link"]["relation"],
+        "declared_producer"
+    );
+    assert!(result["current"]["producer_link"]["to"]
+        .as_str()
+        .unwrap()
+        .starts_with("dbt:resource:"));
+    assert_eq!(
+        result["current"]["recorded_execution"]["before_snapshot"],
+        3
+    );
+    assert_eq!(result["current"]["recorded_execution"]["exit_code"], 0);
+    assert_eq!(
+        result["current"]["recorded_execution"]["file_change"],
+        "changed"
+    );
+    assert_eq!(result["metric_comparisons"][0]["delta"], 3.0);
+}
+
+#[test]
+fn partial_inventory_cannot_establish_equality_or_deletion() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--graph"]);
+    fs::write(
+        root.join("onedp-graph.json"),
+        r#"{
+      "dataset_sources":{"schema_version":1,"metadata":["metadata.json"]}
+    }"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("metadata.json"),
+        include_str!("fixtures/dataset-metadata/partial.json"),
+    )
+    .unwrap();
+    run(&root, &["snapshot"]);
+    run(&root, &["snapshot"]);
+    let result = graph(
+        &root,
+        &[
+            "datasets",
+            "2",
+            "--id",
+            "dataset:demo:events",
+            "--from",
+            "1",
+        ],
+    );
+    assert_eq!(result["current"]["observation"]["coverage"], "partial");
+    assert_eq!(result["same_exact_version"], serde_json::Value::Null);
+    assert_ne!(result["baseline"]["version"], result["current"]["version"]);
+    fs::write(
+        root.join("metadata.json"),
+        r#"{"schema_version":1,"schema_version":1,"datasets":[]}"#,
+    )
+    .unwrap();
+    run(&root, &["snapshot"]);
+    let result = graph(&root, &["datasets", "3"]);
+    assert_eq!(result["sources"][0]["status"], "invalid");
+    assert_eq!(result["items"], serde_json::json!([]));
+}
+
+fn qa_dataset_config(root: &Path, options: Value) {
+    let mut file = serde_json::json!({"namespace":"demo","name":"orders","path":"orders.csv"});
+    file.as_object_mut()
+        .unwrap()
+        .extend(options.as_object().unwrap().clone());
+    fs::write(
+        root.join("onedp-graph.json"),
+        serde_json::json!({
+            "dataset_sources":{"schema_version":1,"files":[file]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_dataset_metric_is_stale_after_failed_data_change() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--graph"]);
+    qa_dataset_config(
+        &root,
+        serde_json::json!({"metrics":[
+            {"name":"total","unit":"items","definition":"sum.v1","path":"metrics.json","pointer":"/total"}
+        ]}),
+    );
+    fs::write(root.join("onedp.json"), r#"{"command":["sh","stage.sh"]}"#).unwrap();
+    fs::write(
+        root.join("stage.sh"),
+        r#"if test -e fail; then
+    printf 'id,total\n1,90\n' > orders.csv
+    exit 17
+fi
+printf 'id,total\n1,3\n' > orders.csv
+printf '{"total":3}' > metrics.json
+"#,
+    )
+    .unwrap();
+    run(&root, &["run"]);
+    fs::write(root.join("fail"), "").unwrap();
+    assert_eq!(invoke(&root, &["run"]).status.code(), Some(17));
+    let result = graph(
+        &root,
+        &[
+            "datasets",
+            "4",
+            "--id",
+            "dataset:demo:orders",
+            "--from",
+            "2",
+        ],
+    );
+    let metric = &result["metric_comparisons"][0];
+    assert_eq!(metric["current"]["coverage"], "unknown");
+    assert_eq!(metric["current"]["freshness"], "stale");
+    assert_eq!(metric["current"]["saved_value"], 3.0);
+    assert!(metric["delta"].is_null());
+}
+
+#[test]
+fn qa_dataset_producer_rejects_a_manifest_from_another_project() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--graph"]);
+    fs::write(root.join("orders.csv"), "id\n1\n").unwrap();
+    let mut manifest: Value = serde_json::from_str(DBT_MANIFEST).unwrap();
+    manifest["metadata"]["project_name"] = serde_json::json!("other");
+    fs::write(root.join("manifest.json"), manifest.to_string()).unwrap();
+    qa_dataset_config(
+        &root,
+        serde_json::json!({"producer":{
+            "kind":"dbt","manifest":"manifest.json","unique_id":"model.retail.daily_orders"
+        }}),
+    );
+    run(&root, &["snapshot"]);
+    let result = graph(&root, &["datasets", "1", "--id", "dataset:demo:orders"]);
+    assert_eq!(result["current"]["producer_link"]["status"], "unresolved");
+    assert!(result["current"]["producer_link"]["to"].is_null());
+}
+
+#[test]
+fn qa_dataset_key_flags_columns_absent_from_csv_header() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--graph"]);
+    fs::write(root.join("orders.csv"), "id,total\n1,4\n").unwrap();
+    qa_dataset_config(
+        &root,
+        serde_json::json!({"key":{"fields":["id","missing"],"coverage":"unknown"}}),
+    );
+    run(&root, &["snapshot"]);
+    let result = graph(&root, &["datasets", "1", "--id", "dataset:demo:orders"]);
+    let key = &result["current"]["observation"]["key"];
+    assert_eq!(key["status"], "invalid");
+    assert_eq!(key["missing_fields"], serde_json::json!(["missing"]));
+}
+
+#[test]
+fn qa_dataset_unsupported_config_does_not_hide_coco() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--graph"]);
+    graph_instances(&root, 1);
+    fs::write(
+        root.join("onedp-graph.json"),
+        r#"{
+      "datasets":[{"id":"vision","annotations":"instances.json","images":"."}],
+      "dataset_sources":{"schema_version":999,"future_field":true}
+    }"#,
+    )
+    .unwrap();
+    run(&root, &["snapshot"]);
+    let context = graph(&root, &["context", "1"]);
+    assert_eq!(context["config_status"], "available");
+    assert!(context["entities"]["items"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("vision:image:1")));
+    let result = graph(&root, &["datasets", "1"]);
+    assert_eq!(result["sources"][0]["status"], "unsupported");
+}
+
+#[test]
+fn qa_dataset_cold_context_names_exact_snapshot_to_index() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    run(&root, &["snapshot"]);
+    let output = invoke(&root, &["--json", "graph", "context", "1"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("onedp graph index 1"));
+}
+
+#[test]
+fn qa_dataset_rebuild_repairs_corrupt_version_content() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--graph"]);
+    fs::write(
+        root.join("onedp-graph.json"),
+        r#"{"dataset_sources":{"schema_version":1,"metadata":["meta.json"]}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("meta.json"),
+        include_str!("fixtures/dataset-metadata/complete.json"),
+    )
+    .unwrap();
+    run(&root, &["snapshot"]);
+    let args = ["datasets", "1", "--id", "dataset:demo:orders"];
+    let original = graph(&root, &args);
+    let mut damaged = original["current"]["content"].clone();
+    damaged["partitions"][0]["token"] = serde_json::json!("tampered");
+    let db = rusqlite::Connection::open(root.join(".onedp/graph.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE dataset_graph_v1_versions SET content=?1 WHERE version=?2",
+        rusqlite::params![
+            damaged.to_string(),
+            original["current"]["version"].as_str().unwrap()
+        ],
+    )
+    .unwrap();
+    drop(db);
+    let output = invoke(
+        &root,
+        &["graph", "datasets", "1", "--id", "dataset:demo:orders"],
+    );
+    assert!(!output.status.success());
+    graph(&root, &["index", "1", "--rebuild"]);
+    assert_eq!(graph(&root, &args), original);
+}

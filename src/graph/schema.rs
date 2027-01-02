@@ -80,6 +80,21 @@ enum Status {
 }
 
 impl Schema {
+    pub(super) fn missing_csv_key_fields<'a>(&self, key: &'a [String]) -> Vec<&'a str> {
+        if !matches!((self.format, self.status), (Format::Csv, Status::Sampled)) {
+            return Vec::new();
+        }
+        key.iter()
+            .filter(|name| {
+                !self
+                    .fields
+                    .iter()
+                    .any(|field| field.path == [name.as_str()])
+            })
+            .map(String::as_str)
+            .collect()
+    }
+
     fn new(format: Format, status: Status) -> Self {
         Self {
             format,

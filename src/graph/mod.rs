@@ -216,9 +216,15 @@ enum SourceStatus {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
-    #[serde(default)]
-    datasets: Vec<DatasetConfig>,
-    dataset_sources: Option<dataset_metadata::Sources>,
+    #[serde(default, deserialize_with = "configured_datasets")]
+    datasets: Option<Vec<DatasetConfig>>,
+    dataset_sources: Option<Value>,
+}
+
+fn configured_datasets<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<DatasetConfig>>, D::Error> {
+    Vec::deserialize(deserializer).map(Some)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -260,11 +266,10 @@ fn valid_evidence_path(path: &str) -> bool {
 impl Config {
     fn valid(&self) -> bool {
         let mut ids = BTreeSet::new();
-        self.dataset_sources
-            .as_ref()
-            .is_none_or(dataset_metadata::Sources::valid)
-            && self.datasets.len() <= 100
-            && self.datasets.iter().all(|dataset| {
+        let datasets = self.datasets.as_deref().unwrap_or_default();
+        (self.datasets.is_some() || self.dataset_sources.is_some())
+            && datasets.len() <= 100
+            && datasets.iter().all(|dataset| {
                 let mut images = BTreeSet::new();
                 valid_dataset(&dataset.id)
                     && ids.insert(&dataset.id)
@@ -573,7 +578,7 @@ impl Indexer<'_> {
         }
         let config = match serde_json::from_slice::<Config>(&self.pipeline.evidence_bytes(version)?)
         {
-            Ok(config) if config.valid() => config.datasets,
+            Ok(config) if config.valid() => config.datasets.unwrap_or_default(),
             _ => {
                 source.status = SourceStatus::Invalid;
                 Vec::new()
