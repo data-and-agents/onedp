@@ -3016,9 +3016,40 @@ fn config_pattern_and_size_errors_have_stable_reasons() {
     }
 
     fs::write(root.join("onedp.json"), "{\"command\":[]}\n").unwrap();
-    fs::write(root.join(".onedpignore"), "{bad\n").unwrap();
-    let output = invoke(&root, &["preview", "--json"]);
-    assert_eq!(output.status.code(), Some(1));
-    let err: Value = serde_json::from_slice(&output.stderr).unwrap();
-    assert_eq!(err["error"]["reason"], "error");
+    let big = vec![b'x'; (1 << 20) + 1];
+    for name in [".onedpignore", ".gitignore"] {
+        for (contents, reason, message) in [
+            (
+                b"{bad\n".to_vec(),
+                "invalid_config",
+                "invalid capture pattern in ignore rules or onedp.json".to_owned(),
+            ),
+            (
+                b"a\xff\n".to_vec(),
+                "invalid_config",
+                "stream did not contain valid UTF-8".to_owned(),
+            ),
+            (
+                big.clone(),
+                "size_limit",
+                format!("ignore file {name:?} exceeds 1 MiB"),
+            ),
+        ] {
+            fs::write(root.join(name), contents).unwrap();
+            for args in [&["preview", "--json"][..], &["snapshot", "--json"][..]] {
+                let output = invoke(&root, args);
+                assert_eq!(output.status.code(), Some(1), "name={name} args={args:?}");
+                let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+                assert_eq!(
+                    err["error"]["reason"], reason,
+                    "name={name} args={args:?} err={err}"
+                );
+                assert_eq!(
+                    err["error"]["message"], message,
+                    "name={name} args={args:?}"
+                );
+            }
+        }
+        fs::remove_file(root.join(name)).unwrap();
+    }
 }

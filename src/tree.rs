@@ -379,6 +379,15 @@ fn load_git_exclude(root: &OwnedFd) -> Result<Option<Gitignore>> {
     load_ignore_file(&info_dir, "exclude", "")
 }
 
+fn ignore_too_large(name: &str) -> Box<dyn std::error::Error> {
+    crate::AppError::error(
+        crate::ErrorReason::SizeLimit,
+        format!("ignore file {name:?} exceeds 1 MiB"),
+        None,
+    )
+    .into()
+}
+
 fn load_ignore_file(dir: &OwnedFd, name: &str, anchor: &str) -> Result<Option<Gitignore>> {
     let fd = match openat(dir, name, REGULAR, Mode::empty()) {
         Ok(fd) => fd,
@@ -390,17 +399,24 @@ fn load_ignore_file(dir: &OwnedFd, name: &str, anchor: &str) -> Result<Option<Gi
         return Ok(None);
     }
     if stat.st_size as u64 > MAX_IGNORE_FILE {
-        return Err(format!("ignore file {name:?} exceeds 1 MiB").into());
+        return Err(ignore_too_large(name));
     }
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     File::from(fd)
         .take(MAX_IGNORE_FILE + 1)
-        .read_to_string(&mut text)?;
-    if text.len() as u64 > MAX_IGNORE_FILE {
-        return Err(format!("ignore file {name:?} exceeds 1 MiB").into());
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_IGNORE_FILE {
+        return Err(ignore_too_large(name));
     }
+    let text = String::from_utf8(bytes).map_err(|_| {
+        crate::AppError::error(
+            crate::ErrorReason::InvalidConfig,
+            "stream did not contain valid UTF-8",
+            None,
+        )
+    })?;
     let lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    build_patterns(anchor, &lines, false)
+    build_patterns(anchor, &lines, true)
 }
 
 fn build_patterns(
