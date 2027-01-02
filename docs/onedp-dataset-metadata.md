@@ -17,3 +17,32 @@ The dataset record requires `namespace`, `name`, `source`, `coverage` and `parti
 Order is immaterial for partition IDs. Reject duplicates, even if tokens agree. For exact version equality require complete coverage and all exact tokens. Canonically sort the set by ID before encoding or hashing. Scope reuse by dataset identity, source kind and locator, partition ID and token. Retain coverage and provenance even when content parts are shared. Partial or opaque evidence receives a snapshot-scoped observation identity. Complete empty inventories represent an observed empty dataset.
 
 The v1 interchange carries full inventories. It does not carry cursor deltas. Producers can update an inventory from a change feed and emit a complete inventory when continuity is known. On cursor loss, emit partial coverage until reconciled. The CLI may reuse unchanged exact parts between inventories without opening payloads. Full inventories cost O(P) metadata. Metadata-only imports contain no dataset bytes and promise no restore. The G5 storage implementation can persist shared parts separately; its private disk layout does not change this interchange.
+
+### Local partition inventories
+
+Declare the inventory in the saved `onedp-graph.json`. Each partition ID names one file within the dataset's stable source scope.
+
+```json
+{
+  "dataset_sources": {
+    "schema_version": 1,
+    "partitioned_files": [{
+      "namespace": "sales",
+      "name": "orders",
+      "locator": "warehouse/orders",
+      "partitions": [
+        {"id": "jan", "path": "warehouse/orders/january.csv"},
+        {"id": "feb", "path": "warehouse/orders/february.csv"}
+      ]
+    }]
+  }
+}
+```
+
+The declaration defines the membership of this dataset. A declared path missing from the snapshot makes the inventory partial and appears in `observation.missing_partitions`. To record an intentional removal, remove its entry from the declaration and capture all remaining files. To rename a file, change its path and retain its partition ID and dataset locator. Capture computes the saved file digests. The partition index reads those digests from the catalog, so even a clean rebuild requires zero partition payload reads for this projection. Existing discovery or schema commands can independently sample supported formats.
+
+Run `onedp graph datasets 2 --id dataset:sales:orders --from 1` to compare pinned inventories. The command orders changes by partition ID. A missing ID establishes removal only with complete later coverage, and establishes addition only with complete earlier coverage. Opaque evidence gives an unknown comparison for a shared ID. A changed source locator starts a new comparison scope. Partial inventory coverage still permits comparing individual exact tokens observed on both sides.
+
+The graph transaction stores immutable evidence and an ordered list of references for each new version before publishing the snapshot pin. Full inventories cost O(P) metadata and a changed version needs O(P) references. Exact parts can be reused across snapshots in either index order. Partial inventories with exact entries can reuse those entries. Opaque entries have snapshot-scoped identities. Limits are 4,096 entries per inventory, 100 local inventories, and 64 KiB per graph config.
+
+Partition tokens describe versions. The partition comparison reports row comparison as unavailable and the incremental metric as null. This profile inspects zero rows and allocates zero row-sort spill. The separate metric comparisons operate on complete, compatible values supplied at dataset scope. A future row comparison would require verified, globally unique non-null keys across both complete observations.
