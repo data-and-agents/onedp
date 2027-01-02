@@ -218,7 +218,7 @@ enum SourceStatus {
 struct Config {
     #[serde(default, deserialize_with = "configured_datasets")]
     datasets: Option<Vec<DatasetConfig>>,
-    dataset_sources: Option<dataset_metadata::Sources>,
+    dataset_sources: Option<Value>,
 }
 
 fn configured_datasets<'de, D: serde::Deserializer<'de>>(
@@ -268,10 +268,6 @@ impl Config {
         let mut ids = BTreeSet::new();
         let datasets = self.datasets.as_deref().unwrap_or_default();
         (self.datasets.is_some() || self.dataset_sources.is_some())
-            && self
-                .dataset_sources
-                .as_ref()
-                .is_none_or(dataset_metadata::Sources::valid)
             && datasets.len() <= 100
             && datasets.iter().all(|dataset| {
                 let mut images = BTreeSet::new();

@@ -148,3 +148,14 @@ observations and do not attribute writes or causation to the command.
 Declare file metrics with a name, unit, definition, saved path and JSON
 pointer. The graph compares numerical values only when both observations
 have complete metric coverage and matching names, units and definitions.
+
+An unsupported or invalid `dataset_sources` section is reported in the
+dataset source list. A valid COCO configuration in the same file still
+applies. A declared CSV key that names absent columns in a known header
+has `status: invalid` and lists the missing fields.
+
+A dbt producer resolves only when the saved manifest project name matches
+the package component of the declared unique ID. If a failed run changed
+the saved dataset and left a metric file's contents unchanged, inspection
+retains the number as `saved_value`, marks its freshness stale and leaves
+the comparison delta null.
