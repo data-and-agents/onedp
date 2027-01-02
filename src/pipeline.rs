@@ -12,11 +12,13 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     os::unix::{
         fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
-        process::ExitStatusExt,
+        process::{CommandExt, ExitStatusExt},
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::atomic::{AtomicI32, Ordering},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const FORMAT: i64 = 1;
@@ -142,6 +144,10 @@ pub(crate) struct Snapshot {
     pub run: Option<RunEvidence>,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct RunEvidence {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -149,6 +155,10 @@ pub(crate) struct RunEvidence {
     pub before: i64,
     command: Vec<String>,
     pub exit_code: i32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub timed_out: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, clap::Args)]
@@ -212,6 +222,8 @@ pub(crate) struct RunOutcome {
     pub before: i64,
     pub after: i64,
     pub exit_code: i32,
+    pub timed_out: bool,
+    pub timeout_secs: Option<u64>,
     pub graph_warnings: Vec<i64>,
 }
 
@@ -221,6 +233,10 @@ pub(crate) struct RunFailure {
     pub before: Option<i64>,
     pub exit_code: Option<i32>,
     pub graph_warnings: Vec<i64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub timed_out: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
 }
 
 impl RunFailure {
@@ -708,48 +724,74 @@ impl Pipeline {
         child_stdout_to_stderr: bool,
         allow_secret: bool,
         declaration: Declaration,
+        timeout_secs: Option<u64>,
+        override_command: Option<Vec<String>>,
     ) -> Result<RunOutcome> {
         let mut progress = RunFailure {
             phase: "before",
             before: None,
             exit_code: None,
             graph_warnings: Vec::new(),
+            timed_out: false,
+            timeout_secs: None,
         };
         let declared = declaration.checked().map_err(|e| progress.error(e))?;
-        let (before, config) = self
-            .capture("Before ETL", None, allow_secret, read_config)
-            .map_err(|e| progress.error(e))?;
+        if let Some(ref cmd) = override_command {
+            validate_command(cmd, "command").map_err(|e| progress.error(e))?;
+        }
+        let (before, command) = match override_command {
+            Some(cmd) => {
+                let (id, ()) = self
+                    .capture("Before ETL", None, allow_secret, |_, _, _| Ok(()))
+                    .map_err(|e| progress.error(e))?;
+                (id, cmd)
+            }
+            None => {
+                let (id, config) = self
+                    .capture("Before ETL", None, allow_secret, read_config)
+                    .map_err(|e| progress.error(e))?;
+                (id, config.command)
+            }
+        };
         progress.before = Some(before);
         progress.graph_warnings.extend(self.maintain_graph(before));
         progress.phase = "launch";
-        let mut args = config.command.iter();
+        let mut args = command.iter();
         let program = args.next().expect("validated command");
         let mut cmd = Command::new(program);
         cmd.args(args).current_dir(&self.root);
+        if timeout_secs.is_some() {
+            cmd.process_group(0);
+            install_interrupt_handlers();
+        }
         if child_stdout_to_stderr {
             let stderr = rustix::io::dup(io::stderr()).map_err(|e| progress.error(e.into()))?;
             cmd.stdout(Stdio::from(stderr));
         }
         let mut child = cmd.spawn().map_err(|e| progress.error(e.into()))?;
+        let pgid = child.id();
         progress.phase = "wait";
-        let status = child.wait().map_err(|e| progress.error(e.into()))?;
-        let exit_code = status
-            .code()
-            .or_else(|| status.signal().map(|sig| 128 + sig))
-            .unwrap_or(1);
+        let (exit_code, timed_out) =
+            wait_with_timeout(&mut child, pgid, timeout_secs).map_err(|e| progress.error(e))?;
         let evidence = RunEvidence {
             declared,
             before,
-            command: config.command,
+            command,
             exit_code,
+            timed_out,
+            timeout_secs: timed_out.then_some(timeout_secs).flatten(),
         };
-        let message = if exit_code == 0 {
+        let message = if timed_out {
+            format!("After ETL (timed out after {}s)", timeout_secs.unwrap_or(0))
+        } else if exit_code == 0 {
             "After ETL".to_owned()
         } else {
             format!("After ETL (failed, exit {exit_code})")
         };
         progress.phase = "after";
         progress.exit_code = Some(exit_code);
+        progress.timed_out = timed_out;
+        progress.timeout_secs = timed_out.then_some(timeout_secs).flatten();
         let (after, ()) = self
             .capture(&message, Some(&evidence), allow_secret, |_, _, _| Ok(()))
             .map_err(|e| progress.error(e))?;
@@ -759,6 +801,8 @@ impl Pipeline {
             before,
             after,
             exit_code,
+            timed_out,
+            timeout_secs,
         })
     }
 
@@ -1527,6 +1571,114 @@ fn read_config(db: &Connection, id: i64, packs: Option<&Path>) -> Result<Config>
         .into());
     }
     Ok(config)
+}
+
+fn validate_command(command: &[String], label: &str) -> Result<()> {
+    if command.first().is_none_or(String::is_empty) {
+        return Err(crate::AppError::error(
+            crate::ErrorReason::MissingCommand,
+            format!("set {label} to an executable followed by its arguments"),
+            Some("Pass an executable and its arguments after --.".into()),
+        )
+        .into());
+    }
+    if command.iter().any(|arg| arg.contains('\0')) {
+        return Err(crate::AppError::error(
+            crate::ErrorReason::InvalidConfig,
+            format!("{label} contains an invalid argument"),
+            Some("Remove NUL bytes from the command arguments after --.".into()),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+const MAX_TIMEOUT_SECS: u64 = 7 * 24 * 60 * 60;
+static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn note_interrupt(sig: libc::c_int) {
+    INTERRUPTED.store(sig, Ordering::SeqCst);
+}
+
+fn install_interrupt_handlers() {
+    INTERRUPTED.store(0, Ordering::SeqCst);
+    // SAFETY: the handler only stores an atomic flag.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = note_interrupt as *const () as usize;
+        action.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut action.sa_mask);
+        libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
+        libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
+    }
+}
+
+fn signal_process_group(pgid: u32, signal: rustix::process::Signal) {
+    if let Some(pid) = i32::try_from(pgid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    {
+        let _ = rustix::process::kill_process_group(pid, signal);
+    }
+}
+
+fn stop_process_group(child: &mut std::process::Child, pgid: u32) -> Result<()> {
+    signal_process_group(pgid, rustix::process::Signal::TERM);
+    let grace_end = Instant::now() + Duration::from_millis(500);
+    let mut reaped = false;
+    while Instant::now() < grace_end {
+        if child.try_wait()?.is_some() {
+            reaped = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    signal_process_group(pgid, rustix::process::Signal::KILL);
+    if !reaped {
+        let _ = child.wait();
+    }
+    Ok(())
+}
+
+fn wait_with_timeout(
+    child: &mut std::process::Child,
+    pgid: u32,
+    timeout_secs: Option<u64>,
+) -> Result<(i32, bool)> {
+    const TIMEOUT_EXIT_CODE: i32 = 124;
+    let Some(secs) = timeout_secs else {
+        let status = child.wait()?;
+        let exit_code = status
+            .code()
+            .or_else(|| status.signal().map(|sig| 128 + sig))
+            .unwrap_or(1);
+        return Ok((exit_code, false));
+    };
+    if secs > MAX_TIMEOUT_SECS {
+        return Err(format!("--timeout must be at most {MAX_TIMEOUT_SECS} seconds").into());
+    }
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(secs))
+        .ok_or("--timeout is too large")?;
+    loop {
+        let interrupted = INTERRUPTED.load(Ordering::SeqCst);
+        if interrupted != 0 {
+            stop_process_group(child, pgid)?;
+            return Ok((128 + interrupted, false));
+        }
+        if let Some(status) = child.try_wait()? {
+            let exit_code = status
+                .code()
+                .or_else(|| status.signal().map(|sig| 128 + sig))
+                .unwrap_or(1);
+            return Ok((exit_code, false));
+        }
+        if Instant::now() >= deadline {
+            stop_process_group(child, pgid)?;
+            return Ok((TIMEOUT_EXIT_CODE, true));
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
 }
 
 fn store(

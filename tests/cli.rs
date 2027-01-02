@@ -2792,6 +2792,184 @@ fn json_reports_before_id_on_launch_failure_without_echoing_command() {
 }
 
 #[test]
+fn run_timeout_kills_process_group_and_captures_after_snapshot() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    let out = invoke(
+        &root,
+        &[
+            "--json",
+            "run",
+            "--timeout",
+            "1",
+            "--",
+            "sh",
+            "-c",
+            "echo partial > out.txt; (sleep 60) & echo $! > child.pid; wait",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(124));
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["schema_version"], 1);
+    assert_eq!(body["before"], 1);
+    assert_eq!(body["after"], 2);
+    assert_eq!(body["exit_code"], 124);
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["timed_out"], true);
+    assert_eq!(body["timeout_secs"], 1);
+
+    // Lineage records timed_out and the after snapshot captured partial output.
+    let lin = lineage(&root, &["lineage", "2"]);
+    assert_eq!(lin["snapshot"]["run"]["timed_out"], true);
+    assert_eq!(lin["snapshot"]["run"]["timeout_secs"], 1);
+    assert!(lin["files"]["out.txt"].is_object());
+
+    // Verify grandchild process in the process group was terminated.
+    let pid: i32 = fs::read_to_string(root.join("child.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let alive = Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .unwrap()
+        .success();
+    assert!(
+        !alive,
+        "grandchild pid {pid} should have been killed with process group"
+    );
+}
+
+#[test]
+fn run_one_off_command_records_lineage_and_respects_json_boundary() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    let before_cfg = fs::read_to_string(root.join("onedp.json")).unwrap();
+
+    // --json before `--` belongs to onedp; --json after `--` belongs to the child command.
+    let out = invoke(
+        &root,
+        &[
+            "--json",
+            "run",
+            "--agent",
+            "tester",
+            "--intent",
+            "stage2",
+            "--",
+            "sh",
+            "-c",
+            r#"printf '%s' "$1" > stage.txt"#,
+            "_",
+            "--json",
+        ],
+    );
+    assert!(out.status.success());
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["timed_out"], false);
+    assert_eq!(
+        fs::read_to_string(root.join("stage.txt")).unwrap(),
+        "--json"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("onedp.json")).unwrap(),
+        before_cfg
+    );
+
+    let lin = lineage(&root, &["lineage", "2"]);
+    assert_eq!(lin["snapshot"]["run"]["command"][0], "sh");
+    assert_eq!(lin["snapshot"]["run"]["command"][4], "--json");
+
+    // Without --json before `--`, passing --json after `--` does NOT enable onedp JSON mode.
+    let human = run(
+        &root,
+        &["run", "--", "sh", "-c", "echo ok > h.txt", "_", "--json"],
+    );
+    assert_eq!(human, "Snapshot 4\n");
+
+    // --timeout 0 is rejected as usage error (exit 2).
+    let bad = invoke(&root, &["--json", "run", "--timeout", "0", "--", "true"]);
+    assert_eq!(bad.status.code(), Some(2));
+}
+
+#[cfg(unix)]
+#[test]
+fn run_without_timeout_keeps_the_callers_process_group() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    run(
+        &root,
+        &[
+            "run",
+            "--",
+            "sh",
+            "-c",
+            "ps -o pgid= -p $$ | tr -d ' ' > child.pgid; ps -o pgid= -p $PPID | tr -d ' ' > parent.pgid",
+        ],
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("child.pgid")).unwrap(),
+        fs::read_to_string(root.join("parent.pgid")).unwrap()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn timeout_interrupt_stops_the_child_process_group() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_onedp"))
+        .current_dir(&root)
+        .args([
+            "run",
+            "--timeout",
+            "30",
+            "--",
+            "sh",
+            "-c",
+            "sleep 30 & echo $! > grand.pid; echo $$ > child.pid; wait",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = std::time::Instant::now();
+    while !root.join("grand.pid").exists() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let status = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let exit = child.wait().unwrap();
+    assert_eq!(exit.code(), Some(143));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    for name in ["child.pid", "grand.pid"] {
+        let pid = fs::read_to_string(root.join(name)).unwrap();
+        let alive = Command::new("kill")
+            .args(["-0", pid.trim()])
+            .status()
+            .unwrap()
+            .success();
+        assert!(!alive, "{name} {pid} still alive");
+    }
+}
+
+#[test]
+fn timeout_above_one_week_is_a_usage_error() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    let output = invoke(&root, &["run", "--timeout", "604801", "--", "true"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--timeout must be at most"));
+}
+
+#[test]
 fn json_errors_emit_specific_reasons_and_safe_hints() {
     let (_scratch, root) = fixture();
 
@@ -3352,6 +3530,107 @@ fn text_above_hard_limit_hints_external_restore_only() {
         "Restore the file to a fresh path outside the pipeline."
     );
     assert!(!hint.contains("--max-bytes"));
+}
+
+#[test]
+fn empty_one_off_command_reports_missing_command() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    for args in [
+        &["--json", "run", "--", ""][..],
+        &["run", "--json", "--", ""][..],
+    ] {
+        let output = invoke(&root, args);
+        assert_eq!(output.status.code(), Some(1), "args={args:?}");
+        let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(err["error"]["reason"], "missing_command", "err={err}");
+        assert_eq!(
+            err["error"]["message"],
+            "before capture failed: set command to an executable followed by its arguments"
+        );
+        assert_eq!(
+            err["error"]["hint"],
+            "Pass an executable and its arguments after --."
+        );
+        assert!(err["error"]["run"]["before"].is_null());
+    }
+    assert_eq!(run(&root, &["log"]).lines().count(), 0);
+}
+
+#[test]
+fn timeout_survives_failed_after_capture_and_differs_from_exit_124() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    fs::write(
+        root.join("hang.py"),
+        "open('.env', 'w').close()\nimport time\ntime.sleep(30)\n",
+    )
+    .unwrap();
+    let timed = invoke(
+        &root,
+        &[
+            "--json",
+            "run",
+            "--timeout",
+            "1",
+            "--",
+            "python3",
+            "hang.py",
+        ],
+    );
+    assert_eq!(timed.status.code(), Some(3));
+    let err: Value = serde_json::from_slice(&timed.stderr).unwrap();
+    assert_eq!(err["error"]["code"], 3);
+    assert_eq!(err["error"]["run"]["phase"], "after");
+    assert_eq!(err["error"]["run"]["exit_code"], 124);
+    assert_eq!(err["error"]["run"]["timed_out"], true);
+    assert_eq!(err["error"]["run"]["timeout_secs"], 1);
+    assert!(err["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Inspect live outputs before retrying"));
+
+    fs::remove_file(root.join(".env")).unwrap();
+    fs::write(root.join("exit124.py"), "import sys\nsys.exit(124)\n").unwrap();
+    let plain = invoke(
+        &root,
+        &[
+            "--json",
+            "run",
+            "--timeout",
+            "5",
+            "--",
+            "python3",
+            "exit124.py",
+        ],
+    );
+    assert_eq!(plain.status.code(), Some(124));
+    let ok: Value = serde_json::from_slice(&plain.stdout).unwrap();
+    assert_eq!(ok["exit_code"], 124);
+    assert_eq!(ok["timed_out"], false);
+
+    fs::write(
+        root.join("exit124.py"),
+        "open('.env', 'w').close()\nimport sys\nsys.exit(124)\n",
+    )
+    .unwrap();
+    let failed = invoke(
+        &root,
+        &[
+            "--json",
+            "run",
+            "--timeout",
+            "5",
+            "--",
+            "python3",
+            "exit124.py",
+        ],
+    );
+    assert_eq!(failed.status.code(), Some(3));
+    let err: Value = serde_json::from_slice(&failed.stderr).unwrap();
+    assert_eq!(err["error"]["run"]["exit_code"], 124);
+    assert_ne!(err["error"]["run"]["timed_out"], true);
+    assert!(err["error"]["run"].get("timeout_secs").is_none());
 }
 
 #[test]

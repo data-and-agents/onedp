@@ -253,13 +253,19 @@ enum Command {
     /// Index and query snapshot evidence.
     #[command(subcommand)]
     Graph(graph::Command),
-    /// Run the command in onedp.json with your permissions.
+    /// Run the command in onedp.json, or a one-off command after `--`, with your permissions.
     Run {
         #[command(flatten)]
         declaration: pipeline::Declaration,
         /// Allow snapshotting files that match the built-in secret deny list.
         #[arg(long)]
         allow_secret: bool,
+        /// Stop the child process group after this many seconds and still capture an after snapshot.
+        #[arg(long, value_name = "SECONDS")]
+        timeout: Option<u64>,
+        /// One-off command to run instead of onedp.json command (pass after `--`).
+        #[arg(last = true)]
+        command: Vec<String>,
     },
 }
 
@@ -673,21 +679,40 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
         Command::Run {
             allow_secret,
             declaration,
+            timeout,
+            command,
         } => {
-            let outcome = pipeline.run(json, allow_secret, declaration)?;
+            if timeout == Some(0) {
+                return Err(AppError::usage("--timeout must be at least 1 second").into());
+            }
+            if timeout.is_some_and(|secs| secs > 7 * 24 * 60 * 60) {
+                return Err(AppError::usage("--timeout must be at most 604800 seconds").into());
+            }
+            let override_command = (!command.is_empty()).then_some(command);
+            let outcome =
+                pipeline.run(json, allow_secret, declaration, timeout, override_command)?;
             if json {
-                write_json(
-                    &mut out,
-                    serde_json::json!({
-                        "before": outcome.before,
-                        "after": outcome.after,
-                        "exit_code": outcome.exit_code,
-                        "ok": outcome.exit_code == 0,
-                        "graph_warnings": outcome.graph_warnings,
-                    }),
-                )?;
+                let mut body = serde_json::json!({
+                    "before": outcome.before,
+                    "after": outcome.after,
+                    "exit_code": outcome.exit_code,
+                    "ok": outcome.exit_code == 0,
+                    "timed_out": outcome.timed_out,
+                    "graph_warnings": outcome.graph_warnings,
+                });
+                if let Some(secs) = outcome.timeout_secs {
+                    body["timeout_secs"] = serde_json::json!(secs);
+                }
+                write_json(&mut out, body)?;
             } else if outcome.exit_code == 0 {
                 writeln!(out, "Snapshot {}", outcome.after)?;
+            } else if outcome.timed_out {
+                let secs = outcome.timeout_secs.unwrap_or(0);
+                let _ = writeln!(
+                    io::stderr(),
+                    "onedp: ETL timed out after {}s (exit code {}); before snapshot {} and failed snapshot {} are available",
+                    secs, outcome.exit_code, outcome.before, outcome.after
+                );
             } else {
                 let _ = writeln!(
                     io::stderr(),
