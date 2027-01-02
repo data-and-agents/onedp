@@ -143,10 +143,15 @@ pub(crate) fn visit(
 ) -> Result<()> {
     scan(root, filter, |entry, opened| {
         if entry.action == Action::Refuse {
-            return Err(crate::AppError::refused(format!(
-                "refusing to snapshot likely secret {:?}; remove it from capture or explicitly pass --allow-secret",
-                entry.path
-            )).into());
+            return Err(crate::AppError::refused(
+                crate::ErrorReason::LikelySecret,
+                format!(
+                    "refusing to snapshot likely secret {:?}; remove it from capture or explicitly pass --allow-secret",
+                    entry.path
+                ),
+                Some("Run onedp preview to list refused files and exclude them in .onedpignore or move them outside the pipeline.".into()),
+            )
+            .into());
         }
         if let Some((file, executable)) = opened {
             visit_file(&entry.path, file, executable)?;

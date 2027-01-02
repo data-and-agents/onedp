@@ -89,6 +89,8 @@ again and enforces limits on actual bytes. A preview never authorizes a save.
 
 ## Automation and recovery
 
+JSON error envelopes on stderr include a stable `error.reason` string (such as `snapshot_not_found`, `not_initialized`, `file_not_found`, `destination_exists`, or `likely_secret`) and, when a safe next step exists, an optional `error.hint`.
+
 For schema 1 commands accept additional fields. Parse one complete JSON
 value from stdout. `snapshot` and `run` add `graph_warnings`, an array of saved
 IDs whose automatic indexing failed. Fix the graph issue and run

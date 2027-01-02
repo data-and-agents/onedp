@@ -2775,3 +2775,164 @@ fn json_reports_before_id_on_launch_failure_without_echoing_command() {
     assert_eq!(error["error"]["run"]["before"], 1);
     assert!(error["error"]["run"]["exit_code"].is_null());
 }
+
+#[test]
+fn json_errors_emit_specific_reasons_and_safe_hints() {
+    let (_scratch, root) = fixture();
+
+    let check =
+        |dir: &Path, args: &[&str], code: i32, kind: &str, reason: &str, want_hint: bool| {
+            let out = invoke(dir, args);
+            assert_eq!(out.status.code(), Some(code), "args={args:?}");
+            if args.first() != Some(&"preview") {
+                assert!(out.stdout.is_empty(), "args={args:?}");
+            }
+            let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(err["schema_version"], 1);
+            assert_eq!(err["error"]["code"], code);
+            assert_eq!(err["error"]["kind"], kind);
+            assert_eq!(err["error"]["reason"], reason, "args={args:?} err={err}");
+            if want_hint {
+                let hint = err["error"]["hint"]
+                    .as_str()
+                    .expect("expected hint for error");
+                assert!(
+                    !hint.contains("--allow-secret"),
+                    "hint must never suggest --allow-secret: {hint}"
+                );
+                assert!(
+                    !hint.contains("onedp run"),
+                    "hint must never suggest rerunning a command: {hint}"
+                );
+            }
+            err
+        };
+
+    check(
+        &root,
+        &["status", "--json"],
+        1,
+        "error",
+        "not_initialized",
+        true,
+    );
+    check(
+        &root,
+        &["--json", "status", "--nope"],
+        2,
+        "usage",
+        "invalid_usage",
+        false,
+    );
+
+    run(&root, &["init", "--no-graph"]);
+    check(
+        &root,
+        &["restore", "--json"],
+        1,
+        "error",
+        "no_snapshots",
+        true,
+    );
+    check(
+        &root,
+        &["run", "--json"],
+        1,
+        "error",
+        "missing_command",
+        true,
+    );
+
+    fs::write(root.join("data.csv"), "id\n1\n").unwrap();
+    run(&root, &["snapshot", "-m", "v1"]);
+
+    check(
+        &root,
+        &["diff", "99", "--json"],
+        1,
+        "error",
+        "snapshot_not_found",
+        true,
+    );
+    check(
+        &root,
+        &["lineage", "99", "--json"],
+        1,
+        "error",
+        "snapshot_not_found",
+        true,
+    );
+
+    let target = root.parent().unwrap().join("missing-file-out");
+    check(
+        &root,
+        &[
+            "restore",
+            "1",
+            "--path",
+            "nope.csv",
+            "--to",
+            target.to_str().unwrap(),
+            "--json",
+        ],
+        1,
+        "error",
+        "file_not_found",
+        true,
+    );
+
+    let existing = root.parent().unwrap().join("already-exists");
+    fs::write(&existing, "occupied").unwrap();
+    check(
+        &root,
+        &["restore", "1", "--to", existing.to_str().unwrap(), "--json"],
+        1,
+        "error",
+        "destination_exists",
+        true,
+    );
+
+    check(
+        &root,
+        &[
+            "restore",
+            "1",
+            "--to",
+            root.join("inside-restore").to_str().unwrap(),
+            "--json",
+        ],
+        1,
+        "error",
+        "restore_inside_pipeline",
+        true,
+    );
+
+    fs::write(root.join(".env"), "API_KEY=secret\n").unwrap();
+    check(
+        &root,
+        &["preview", "--json"],
+        3,
+        "refused",
+        "likely_secret",
+        true,
+    );
+    check(
+        &root,
+        &["snapshot", "--json"],
+        3,
+        "refused",
+        "likely_secret",
+        true,
+    );
+    fs::remove_file(root.join(".env")).unwrap();
+
+    fs::write(root.join("onedp.json"), "{not-json").unwrap();
+    check(
+        &root,
+        &["preview", "--json"],
+        1,
+        "error",
+        "invalid_config",
+        false,
+    );
+}
