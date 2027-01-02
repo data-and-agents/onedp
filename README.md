@@ -11,107 +11,79 @@ Build data pipelines with agents. Version every meaningful change. Give future a
 
 ## Install the CLI
 
-Run the following in a terminal after the
-[v0.4.0 GitHub release](https://github.com/data-and-agents/onedp/releases/tag/v0.4.0)
-is available. It downloads the archive and `SHA256SUMS` over HTTPS and
-checks the entry for your archive before extraction or installation.
+Install stable Rust and Cargo via [rustup](https://rustup.rs/) and a C compiler for SQLite.
 
 ```sh
-(
-  set -eu
-  case "$(uname -s)/$(uname -m)" in
-    Darwin/arm64)
-      target=aarch64-apple-darwin
-      ;;
-    Linux/x86_64)
-      target=x86_64-unknown-linux-musl
-      ;;
-    *)
-      printf '%s\n' 'No v0.4.0 binary archive for this system. See Install from source.' >&2
-      exit 1
-      ;;
-  esac
-
-  release=https://github.com/data-and-agents/onedp/releases/download/v0.4.0
-  archive="onedp-v0.4.0-${target}.tar.gz"
-  download_dir=$(mktemp -d "${TMPDIR:-/tmp}/onedp.XXXXXX")
-  trap 'rm -rf -- "$download_dir"' 0
-  cd "$download_dir"
-  curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-    --output "$archive" "$release/$archive"
-  curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-    --output SHA256SUMS "$release/SHA256SUMS"
-
-  awk -v archive="$archive" '
-    NF == 2 && $2 == archive && length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/ {
-      print $1 "  " archive
-      matches++
-    }
-    END { if (matches != 1) exit 1 }
-  ' SHA256SUMS > archive.sha256 || {
-    printf 'Expected one checksum for %s in SHA256SUMS.\n' "$archive" >&2
-    exit 1
-  }
-  case "$target" in
-    aarch64-apple-darwin) shasum -a 256 -c archive.sha256 ;;
-    x86_64-unknown-linux-musl) sha256sum -c archive.sha256 ;;
-  esac
-
-  tar -xzf "$archive"
-  mkdir -p "$HOME/.local/bin"
-  install -m 755 onedp "$HOME/.local/bin/onedp"
-  "$HOME/.local/bin/onedp" --version
-)
+cargo install onedp --locked
+onedp --version
 ```
 
-Add `$HOME/.local/bin` to `PATH` in the shells where you use onedp.
+[Installation alternatives](#installation-alternatives) · [Set up the agent skill](#set-up-the-agent-skill)
 
-The Apple Silicon binary has an ad hoc signature and no Apple notarization.
-Gatekeeper can block a browser-downloaded copy that carries quarantine
-metadata. Use the terminal download above. If macOS still blocks execution,
-[build from source](#install-from-source).
+## Installation alternatives
 
-If v0.4.0 is available on crates.io, you can also use
-`cargo install onedp --version '=0.4.0' --locked` with the build prerequisites
-below.
+<a name="prebuilt-binaries-and-checksums"></a>
+<details>
+<summary>Prebuilt binaries and checksums</summary>
 
-### Install from source
+Download the archive for Apple Silicon macOS or x86-64 Linux and its
+`SHA256SUMS` from the same [GitHub release](https://github.com/data-and-agents/onedp/releases).
+Before extracting an archive, run `shasum -a 256 ARCHIVE` on macOS or
+`sha256sum ARCHIVE` on Linux, replacing `ARCHIVE` with its filename. Check that
+the digest matches the entry for that filename in `SHA256SUMS`. Extract the
+verified archive and place `onedp` in a directory on your `PATH`.
 
-Use stable Rust (minimum 1.89) and a C compiler for bundled SQLite. On macOS, install the
-Xcode Command Line Tools. On Debian or Ubuntu, install `build-essential`.
-Run this command from the source checkout.
+The macOS binary is ad hoc signed. If Gatekeeper blocks it,
+[install from source](#install-from-source).
+
+</details>
+
+<a name="install-from-source"></a>
+<details>
+<summary>Install from source</summary>
+
+`cargo install onedp --locked` uses the published crates.io package and its
+lockfile. To try checkout features such as `onedp preview` if they are
+unavailable in your installed version, build from the repository root.
+Install the Xcode Command Line Tools on macOS or `build-essential` on Debian
+or Ubuntu if you need a C compiler.
 
 ```sh
 cargo +stable install --locked --path .
 onedp --version
 ```
 
-Cargo fetches missing locked dependencies. Add `--offline` when the required
-crates are already cached. If your shell cannot find `onedp`, add Cargo's
-binary directory to `PATH`. It defaults to `$HOME/.cargo/bin`. The installed
-CLI runs locally and supports offline workflows.
+Cargo's bin directory defaults to `$HOME/.cargo/bin`. Add it to `PATH` if your
+shell cannot find `onedp` after either Cargo install. Add `--offline` to the
+install command when the required crates are already cached.
+
+</details>
 
 ## Set up the agent skill
 
-Download `onedp-skill-v0.4.0.tar.gz` from the same GitHub release. Compare the
-digest against `SHA256SUMS` before extracting it. Review any existing skill
-at the destination before replacing it.
+<details>
+<summary>Install and use the skill</summary>
+
+Download the `onedp-skill` archive from the
+[GitHub release](https://github.com/data-and-agents/onedp/releases) for your
+CLI version. [Verify its checksum](#prebuilt-binaries-and-checksums) before
+extracting it. Review any existing skill at the destination before replacing it.
 
 ```sh
-tar -xzf onedp-skill-v0.4.0.tar.gz
 skill_dir="$HOME/.agents/skills/onedp"
 mkdir -p "$skill_dir"
 cp onedp/SKILL.md "$skill_dir/SKILL.md"
 ```
 
-From a source checkout, use `skills/onedp/SKILL.md` as the source file.
+From a source checkout, use [`skills/onedp/SKILL.md`](skills/onedp/SKILL.md)
+as the source file.
 
-Start a new session after installing the skill. In Codex, you can select it with `$onedp`.
-You can also ask in plain language.
+Start a new session after installing the skill. In Codex, select it with
+`$onedp` or ask in plain language.
 
-> Help me run the onedp GrassClover biomass example. Tell me what it needs before we start. Show what changed, check that every row was kept, and show me how to recover the original data.
+> Help me use onedp to track changes and recover files in my project.
 
-After the first download, the example can run offline with verified cached inputs.
+</details>
 
 ## Preview a capture
 
