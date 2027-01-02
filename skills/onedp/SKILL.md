@@ -88,7 +88,7 @@ up to 256 KiB. Selected paths cannot prove reads, writes or causation.
 
 ## Validate and explain
 
-Compare `onedp diff BEFORE AFTER` and read the lineage for code and config
+Use `onedp show SNAPSHOT PATH` or `onedp diff BEFORE AFTER --text --path PATH` to inspect size-capped UTF-8 code and config changes directly. Compare `onedp diff BEFORE AFTER` and read the lineage for code and config
 evidence. Check domain invariants directly. For CSV, compare keys, counts,
 values, and schema against the intended changes. A file diff identifies changed
 payloads and modes. Saved evidence cannot establish per-file access or causality.

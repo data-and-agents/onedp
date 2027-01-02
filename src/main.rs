@@ -3,7 +3,7 @@ use pipeline::{Pipeline, Version};
 use serde::Serialize;
 use std::{
     env, fmt,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::PathBuf,
     process::ExitCode,
 };
@@ -12,6 +12,7 @@ mod graph;
 mod manifest;
 mod pack;
 mod pipeline;
+mod textdiff;
 mod tree;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -62,6 +63,8 @@ pub(crate) enum ErrorReason {
     ReservedPath,
     SizeLimit,
     InvalidDeclaration,
+    BinaryFile,
+    FileTooLarge,
 }
 
 impl ErrorReason {
@@ -82,6 +85,8 @@ impl ErrorReason {
             Self::ReservedPath => "reserved_path",
             Self::SizeLimit => "size_limit",
             Self::InvalidDeclaration => "invalid_declaration",
+            Self::BinaryFile => "binary_file",
+            Self::FileTooLarge => "file_too_large",
         }
     }
 }
@@ -186,12 +191,37 @@ enum Command {
         #[arg(short = 'n', long, default_value_t = 20)]
         limit: u32,
     },
+    /// Print verified UTF-8 text of one file from a snapshot.
+    Show {
+        /// Snapshot number.
+        snapshot: i64,
+        /// Pipeline-relative logical path.
+        path: String,
+        /// Maximum file size in bytes (up to 1048576).
+        #[arg(long, default_value_t = pipeline::DEFAULT_TEXT_MAX_BYTES)]
+        max_bytes: u64,
+        /// Allow reading files that match the built-in secret deny list.
+        #[arg(long)]
+        allow_secret: bool,
+    },
     /// Compare two snapshots, or compare the latest snapshot with current files.
     Diff {
         from: Option<i64>,
         to: Option<i64>,
         #[command(flatten)]
         page: Page,
+        /// Emit a size-capped unified text diff for one file (requires --path).
+        #[arg(long, requires = "path")]
+        text: bool,
+        /// Pipeline-relative file path to diff when using --text.
+        #[arg(long, requires = "text")]
+        path: Option<String>,
+        /// Maximum file size in bytes for --text (up to 1048576).
+        #[arg(long, default_value_t = pipeline::DEFAULT_TEXT_MAX_BYTES)]
+        max_bytes: u64,
+        /// Allow reading files that match the built-in secret deny list.
+        #[arg(long)]
+        allow_secret: bool,
     },
     /// Export a snapshot, or recover one file, to a new destination.
     Restore {
@@ -400,9 +430,49 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
                 }
             }
         }
-        Command::Diff { from, to, page } => {
-            let resolved_from = from.or(pipeline.head()?);
+        Command::Show {
+            snapshot,
+            path,
+            max_bytes,
+            allow_secret,
+        } => {
+            let shown = pipeline.show(snapshot, &path, max_bytes, allow_secret)?;
             if json {
+                write_json(
+                    &mut out,
+                    serde_json::json!({
+                        "snapshot": snapshot,
+                        "path": path,
+                        "digest": shown.version.digest,
+                        "size": shown.version.size,
+                        "executable": shown.version.executable,
+                        "content": shown.content,
+                    }),
+                )?;
+            } else {
+                write_human_text(&mut out, &shown.content)?;
+            }
+        }
+        Command::Diff {
+            from,
+            to,
+            page,
+            text,
+            path,
+            max_bytes,
+            allow_secret,
+        } => {
+            let resolved_from = from.or(pipeline.head()?);
+            if text {
+                let path = path.expect("clap requires --path with --text");
+                let outcome =
+                    pipeline.diff_text(resolved_from, to, &path, max_bytes, allow_secret)?;
+                if json {
+                    write_json(&mut out, &outcome)?;
+                } else {
+                    write_human_text(&mut out, &outcome.diff)?;
+                }
+            } else if json {
                 let mut changes = Vec::new();
                 pipeline.diff(resolved_from, to, &page.after, page.limit, |p, a, b| {
                     changes.push(record_change(p, a, b));
@@ -481,6 +551,20 @@ fn execute(command: Command, json: bool) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn write_human_text(out: &mut impl Write, text: &str) -> io::Result<()> {
+    if !io::stdout().is_terminal() {
+        return out.write_all(text.as_bytes());
+    }
+    for ch in text.chars() {
+        if ch == '\n' || ch == '\t' || !ch.is_control() {
+            write!(out, "{ch}")?;
+        } else {
+            write!(out, "\\u{{{:x}}}", ch as u32)?;
+        }
+    }
+    Ok(())
 }
 
 fn record_change(path: &str, old: Option<&Version>, new: Option<&Version>) -> Change {

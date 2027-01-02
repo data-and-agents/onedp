@@ -87,6 +87,10 @@ observed sizes. It cannot verify payload reads, predict child outputs, check
 catalog format or capacity, or reserve free space. Each real capture scans
 again and enforces limits on actual bytes. A preview never authorizes a save.
 
+## Inspecting saved text
+
+Use `onedp show SNAPSHOT PATH` to print verified UTF-8 text from catalog formats 1 through 3, or `onedp diff [FROM] [TO] --text --path PATH` for a unified text diff. Both default to a 64 KiB cap (`--max-bytes`, up to 1 MiB), reject binary files, and refuse likely secrets unless `--allow-secret` is explicitly passed.
+
 ## Automation and recovery
 
 JSON error envelopes on stderr include a stable `error.reason` string (such as `snapshot_not_found`, `not_initialized`, `file_not_found`, `destination_exists`, or `likely_secret`) and, when a safe next step exists, an optional `error.hint`.
