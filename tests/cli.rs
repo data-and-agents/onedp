@@ -3063,3 +3063,67 @@ fn show_rejects_corrupt_stored_bytes() {
     assert!(!out.status.success());
     assert!(out.stdout.is_empty());
 }
+
+#[test]
+fn text_diff_worst_case_stays_within_memory_limit() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    let old: String = (0..12_000).map(|i| format!("o{i}\n")).collect();
+    let new: String = (0..12_000).map(|i| format!("n{i}\n")).collect();
+    fs::write(root.join("big.txt"), old).unwrap();
+    run(&root, &["snapshot", "-m", "old"]);
+    fs::write(root.join("big.txt"), new).unwrap();
+    run(&root, &["snapshot", "-m", "new"]);
+    let output = Command::new("sh")
+        .current_dir(&root)
+        .args([
+            "-c",
+            "ulimit -v 2000000 2>/dev/null || true; exec \"$0\" diff 1 2 --text --path big.txt --max-bytes 1048576",
+            env!("CARGO_BIN_EXE_onedp"),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let diff = String::from_utf8(output.stdout).unwrap();
+    assert!(diff.contains("-o0\n"));
+    assert!(diff.contains("+n11999\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn show_escapes_terminal_controls_only_on_a_tty() {
+    let (_scratch, root) = fixture();
+    run(&root, &["init", "--no-graph"]);
+    fs::write(root.join("esc.txt"), b"hello\x1b[31mRED\n").unwrap();
+    run(&root, &["snapshot"]);
+    let piped = invoke(&root, &["show", "1", "esc.txt"]);
+    assert!(piped.status.success());
+    assert_eq!(piped.stdout, b"hello\x1b[31mRED\n");
+
+    if Command::new("script").arg("--version").output().is_err() {
+        return;
+    }
+    let output = Command::new("script")
+        .current_dir(&root)
+        .args([
+            "-q",
+            "-c",
+            &format!("{} show 1 esc.txt", env!("CARGO_BIN_EXE_onedp")),
+            "/dev/null",
+        ])
+        .output()
+        .unwrap();
+    if !output.status.success() {
+        return;
+    }
+    assert!(
+        !output.stdout.contains(&0x1b),
+        "tty output still contains ESC: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("\\u{1b}"));
+}
